@@ -4,6 +4,9 @@ import 'dart:async';
 import 'package:ai_reader/services/reliable_upload_service.dart';
 import 'package:ai_reader/services/database_service.dart';
 import 'package:ai_reader/services/upload_revision.dart';
+import 'package:ai_reader/services/trace_server_content_hash.dart';
+import 'package:ai_reader/services/reading_sync_schema.dart';
+import 'package:ai_reader/services/auth_session_scope.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import '../support/legacy_ai_schema.dart';
@@ -48,7 +51,19 @@ class _FakeUploadClient implements ReliableUploadClient {
     await beforeMutation?.call('trace:$clientEntryId');
     traces[clientEntryId] = Map<String, dynamic>.from(payload);
     if (loseAcknowledgement.remove(clientEntryId)) throw StateError('timeout');
-    return {'id': 'remote-$clientEntryId'};
+    return {
+      ...payload,
+      'id': 'remote-$clientEntryId',
+      'user_id': 'user-a',
+      'client_entry_id': clientEntryId,
+      'sync_confirmation': {
+        'protocol': 1,
+        'server_version': '${payload['client_revision']}',
+        'content_hash': TraceServerContentHash.hash(payload),
+        'writer_id': payload['writer_id'],
+        'client_revision': payload['client_revision'],
+      },
+    };
   }
 
   @override
@@ -154,6 +169,8 @@ Future<void> _createSchema(Database db) async {
       id TEXT PRIMARY KEY,
       user_id TEXT DEFAULT '',
       source TEXT DEFAULT '',
+      book_id TEXT DEFAULT '',
+      user_input TEXT DEFAULT '',
       bmob_id TEXT DEFAULT ''
     )
   ''');
@@ -174,6 +191,7 @@ void main() {
     db = await databaseFactoryFfi.openDatabase(databasePath);
     await _createSchema(db);
     await DatabaseService.createUploadRevisionSchema(db);
+    await createReadingSyncSchema(db);
     clock = _Clock();
     client = _FakeUploadClient();
   });
@@ -190,6 +208,33 @@ void main() {
     userIdProvider: () => 'user-a',
     isAuthenticated: () => true,
   );
+
+  for (final fail in [false, true]) {
+    test(
+      'late upload ${fail ? "failure" : "ack"} after A-B-A keeps queue untouched',
+      () async {
+        AuthSessionScope.publish('user-a', 'synthetic-a');
+        await service().enqueueTrace(
+          db,
+          userId: 'user-a',
+          entityId: 'late',
+          operation: 'create',
+          payload: {'source': 'thought'},
+        );
+        final before = await db.query('pending_upload_operations');
+        client.beforeMutation = (_) async {
+          AuthSessionScope.publish('user-b', 'synthetic-b');
+          AuthSessionScope.publish('user-a', 'synthetic-a');
+          if (fail) throw StateError('synthetic offline');
+        };
+        await service().drain();
+        expect(await db.query('pending_upload_operations'), before);
+        client.beforeMutation = null;
+        await service().drain();
+        expect(await db.query('pending_upload_operations'), isEmpty);
+      },
+    );
+  }
 
   test(
     'progress retry survives restart, coalesces latest revision and allows a newer lower value',
@@ -358,7 +403,7 @@ void main() {
       await db.close();
       databaseFactory = databaseFactoryFfi;
       db = await DatabaseService.openForTesting(databasePath);
-      expect(await db.getVersion(), 18);
+      expect(await db.getVersion(), 19);
       final seeded = (await db.query('pending_upload_operations')).single;
       expect(seeded['client_revision'], 7);
       expect(seeded['operation_id'], 'v16-progress');
@@ -379,7 +424,13 @@ void main() {
   );
 
   test('failed create survives restart and retry is idempotent', () async {
-    await db.insert('user_entries', {'id': 'entry-1', 'bmob_id': ''});
+    await db.insert('user_entries', {
+      'id': 'entry-1',
+      'user_id': 'user-a',
+      'source': 'thought',
+      'user_input': 'latest',
+      'bmob_id': '',
+    });
     final first = service();
     await first.enqueueTrace(
       db,
@@ -478,7 +529,7 @@ void main() {
       expect(pending['generation'], 7);
       await service().drain();
       expect(client.versions.single['client_revision'], 7);
-      expect(await db.getVersion(), 18);
+      expect(await db.getVersion(), 19);
     },
   );
 
@@ -721,7 +772,61 @@ void main() {
       };
       await uploader.drain();
       expect(client.calls, ['trace:first']);
-      expect(await db.query('pending_upload_operations'), hasLength(1));
+      // Neither the in-flight acknowledgement nor the unsent operation belongs
+      // to the new session. Both remain retryable under their original owner.
+      expect(await db.query('pending_upload_operations'), hasLength(2));
+    },
+  );
+
+  for (final rowOwner in ['', 'user-b']) {
+    test(
+      'upload acknowledgement cannot bind a $rowOwner owned local row',
+      () async {
+        await db.insert('user_entries', {
+          'id': 'collision',
+          'user_id': rowOwner,
+          'bmob_id': '',
+        });
+        await service().enqueueTrace(
+          db,
+          userId: 'user-a',
+          entityId: 'collision',
+          operation: 'create',
+          payload: {'source': 'thought'},
+        );
+        await service().drain();
+        final row = (await db.query('user_entries')).single;
+        expect(row['user_id'], rowOwner);
+        expect(row['bmob_id'], '');
+      },
+    );
+  }
+
+  test(
+    'queue confirmation failure rolls back remote identity acknowledgement',
+    () async {
+      await db.insert('user_entries', {
+        'id': 'atomic',
+        'user_id': 'user-a',
+        'source': 'thought',
+        'bmob_id': '',
+      });
+      await service().enqueueTrace(
+        db,
+        userId: 'user-a',
+        entityId: 'atomic',
+        operation: 'create',
+        payload: {'source': 'thought'},
+      );
+      await db.execute(
+        "CREATE TRIGGER fail_ack BEFORE DELETE ON pending_upload_operations BEGIN SELECT RAISE(ABORT, 'synthetic rollback'); END",
+      );
+      await service().drain();
+      expect((await db.query('user_entries')).single['bmob_id'], '');
+      expect(
+        (await db.query('pending_upload_operations')).single['retry_count'],
+        1,
+      );
     },
   );
 

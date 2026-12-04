@@ -9,6 +9,7 @@ import 'package:ai_reader/services/database_service.dart';
 import 'package:ai_reader/services/reading_source_changes.dart';
 import 'package:ai_reader/services/reliable_upload_service.dart';
 import 'package:ai_reader/services/sync_service.dart';
+import 'package:ai_reader/services/trace_server_content_hash.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -111,7 +112,19 @@ class _UploadClient implements ReliableUploadClient {
     Map<String, dynamic> payload,
   ) async {
     if (fail) throw StateError('synthetic offline');
-    return {'id': 'remote'};
+    return {
+      ...payload,
+      'id': 'remote',
+      'user_id': 'owner',
+      'client_entry_id': clientEntryId,
+      'sync_confirmation': {
+        'protocol': 1,
+        'server_version': '1',
+        'content_hash': TraceServerContentHash.hash(payload),
+        'writer_id': payload['writer_id'],
+        'client_revision': payload['client_revision'],
+      },
+    };
   }
 
   @override
@@ -138,7 +151,19 @@ void main() {
     SharedPreferences.setMockInitialValues({'auth_user_id': 'owner'});
     await BmobApi.instance.init(); // No token: singleton drain cannot use HTTP.
     db = _Database();
-    db.read = (table, _) => table == 'user_entries' ? [entry.toMap()] : [];
+    db.read = (table, invocation) => switch (table) {
+      'user_entries' => [entry.toMap()],
+      'highlights' => [
+        {'id': 'highlight', 'bookId': 'book', 'user_id': 'owner'},
+      ],
+      'books' =>
+        invocation.namedArguments[#columns] != null
+            ? [
+                {'id': 'book', 'user_id': 'owner'},
+              ]
+            : [],
+      _ => [],
+    };
     factory = _Factory(db);
     databaseFactory = null;
     databaseFactory = factory;
@@ -254,6 +279,26 @@ void main() {
     });
   }
 
+  for (final name in [
+    'highlight edit',
+    'highlight delete',
+    'permanent book delete',
+  ]) {
+    test('$name rolls back after A-B-A during source lookup', () async {
+      final read = db.read;
+      db.read = (table, invocation) {
+        if (table == 'user_entries') {
+          AuthSessionScope.publish('other', null);
+          AuthSessionScope.publish('owner', null);
+        }
+        return read(table, invocation);
+      };
+      await expectLater(writes[name]!(), throwsA(isA<StaleAuthSession>()));
+      expect(db.committedWrites, isEmpty);
+      expect(notifications, 0);
+    });
+  }
+
   test(
     'listener account switch after commit cannot hide a committed mutation',
     () async {
@@ -315,60 +360,71 @@ void main() {
   }
 
   for (final mode in ['ack', 'retry', 'partial', 'all-failed']) {
-    test('drain $mode reports each committed standalone write', () async {
-      db.read = (table, call) {
-        if (table == 'upload_writer') {
-          return [
-            {'writer_id': 'writer'},
-          ];
-        }
-        if (table == 'pending_upload_operations') {
-          if (call.namedArguments[#columns] != null) {
+    test(
+      'drain $mode publishes only atomic acknowledgements or retry commits',
+      () async {
+        db.read = (table, call) {
+          if (table == 'user_entries') {
             return [
-              {'generation': 1},
+              {'id': 'entry', 'user_id': 'owner', 'book_id': '', 'bmob_id': ''},
             ];
           }
-          return [
-            {
-              'operation_id': 'op',
-              'user_id': 'owner',
-              'entity_type': 'trace',
-              'entity_id': 'entry',
-              'operation': 'create',
-              'payload_json': '{}',
-              'created_at': '2026-01-01',
-              'generation': 1,
-              'client_revision': 1,
-            },
-          ];
+          if (table == 'upload_writer') {
+            return [
+              {'writer_id': 'writer'},
+            ];
+          }
+          if (table == 'pending_upload_operations') {
+            if (call.namedArguments[#columns] != null) {
+              return [
+                {'generation': 1},
+              ];
+            }
+            return [
+              {
+                'operation_id': 'op',
+                'user_id': 'owner',
+                'entity_type': 'trace',
+                'entity_id': 'entry',
+                'operation': 'create',
+                'payload_json': '{}',
+                'created_at': '2026-01-01',
+                'generation': 1,
+                'client_revision': 1,
+              },
+            ];
+          }
+          return [];
+        };
+        final client = _UploadClient()
+          ..fail = mode == 'retry' || mode == 'all-failed';
+        if (mode == 'partial' || mode == 'all-failed') {
+          db.failWrite = 'pending_upload_operations';
         }
-        return [];
-      };
-      final client = _UploadClient()
-        ..fail = mode == 'retry' || mode == 'all-failed';
-      if (mode == 'partial' || mode == 'all-failed') {
-        db.failWrite = 'pending_upload_operations';
-      }
-      final service = ReliableUploadService(
-        databaseProvider: () async => db,
-        client: client,
-        userIdProvider: () => 'owner',
-        isAuthenticated: () => true,
-      );
-      if (mode == 'partial' || mode == 'all-failed') {
-        await expectLater(service.drain(), throwsStateError);
-      } else {
-        await service.drain();
-      }
-      expect(
-        notifications,
-        mode == 'ack'
-            ? 2
-            : mode == 'all-failed'
-            ? 0
-            : 1,
-      );
-    });
+        final service = ReliableUploadService(
+          databaseProvider: () async => db,
+          client: client,
+          userIdProvider: () => 'owner',
+          isAuthenticated: () => true,
+        );
+        if (mode == 'partial' || mode == 'all-failed') {
+          await expectLater(service.drain(), throwsStateError);
+        } else {
+          await service.drain();
+        }
+        expect(notifications, mode == 'ack' || mode == 'retry' ? 1 : 0);
+        if (mode == 'partial' || mode == 'all-failed') {
+          expect(db.committedWrites, isEmpty);
+        }
+        if (mode == 'ack') {
+          expect(db.committedWrites, [
+            'Symbol("insert"):reading_sync_baselines',
+            'Symbol("update"):user_entries',
+            'Symbol("delete"):pending_upload_operations',
+          ]);
+        }
+      },
+    );
   }
 
   test('database open notifies only after successful open', () async {
@@ -383,7 +439,7 @@ void main() {
   });
 
   test(
-    'anonymous sync entry commit notifies even if a later write fails',
+    'anonymous sync keeps unknown traces unclaimed even if a later write fails',
     () async {
       db.failWrite = 'free_notes';
       await expectLater(
@@ -391,34 +447,48 @@ void main() {
         throwsStateError,
       );
       expect(notifications, 1);
-      expect(db.committedWrites, contains('Symbol("update"):user_entries'));
+      expect(
+        db.committedWrites,
+        isNot(contains('Symbol("update"):user_entries')),
+      );
     },
   );
 
-  test('source audit keeps all targeted BookService transactions connected', () {
-    var root = Directory.current;
-    while (!File('${root.path}/lib/services/book_service.dart').existsSync()) {
-      final parent = root.parent;
-      if (parent.path == root.path) fail('repository root unavailable');
-      root = parent;
-    }
-    final source = File(
-      '${root.path}/lib/services/book_service.dart',
-    ).readAsStringSync();
-    // The only unobserved transactions write excluded ai_messages or unversioned
-    // reading_progress. This is a wiring alarm, not a SQLite behavioral test.
-    expect('await db.transaction('.allMatches(source), hasLength(2));
-    expect(
-      'await db.readingSourceTransaction('.allMatches(source),
-      hasLength(18),
-    );
-    final sync = File(
-      '${root.path}/lib/services/sync_service.dart',
-    ).readAsStringSync();
-    expect(
-      "if (table == 'user_entries') ReadingSourceChanges.committed();"
-          .allMatches(sync),
-      hasLength(4),
-    );
-  });
+  test(
+    'source audit keeps all targeted BookService transactions connected',
+    () {
+      var root = Directory.current;
+      while (!File(
+        '${root.path}/lib/services/book_service.dart',
+      ).existsSync()) {
+        final parent = root.parent;
+        if (parent.path == root.path) fail('repository root unavailable');
+        root = parent;
+      }
+      final source = File(
+        '${root.path}/lib/services/book_service.dart',
+      ).readAsStringSync();
+      // Excluded free notes now use two atomic sync transactions; they must not
+      // publish reading-source invalidations or become recap material.
+      final freeNoteSync = source.substring(
+        source.indexOf('static Future<void> _pullRemoteFreeNotesIfPossible'),
+        source.indexOf('static Future<void> _upsertRemoteFreeNoteIfPossible'),
+      );
+      expect('await db.transaction('.allMatches(freeNoteSync), hasLength(2));
+      expect(freeNoteSync, isNot(contains('readingSourceTransaction')));
+      expect('await db.transaction('.allMatches(source), hasLength(4));
+      expect(
+        'await db.readingSourceTransaction('.allMatches(source),
+        hasLength(18),
+      );
+      final sync = File(
+        '${root.path}/lib/services/sync_service.dart',
+      ).readAsStringSync();
+      expect(
+        "if (table == 'user_entries') ReadingSourceChanges.committed();"
+            .allMatches(sync),
+        hasLength(4),
+      );
+    },
+  );
 }

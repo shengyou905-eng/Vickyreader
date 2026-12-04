@@ -3,9 +3,11 @@ import 'dart:io';
 
 import 'package:ai_reader/models/book.dart';
 import 'package:ai_reader/services/book_service.dart';
+import 'package:ai_reader/services/bmob_api.dart';
 import 'package:ai_reader/services/database_service.dart';
 import 'package:ai_reader/services/reliable_upload_service.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import '../support/legacy_ai_schema.dart';
 
@@ -15,7 +17,8 @@ class _Remote implements ReliableUploadClient {
   List<Map<String, dynamic>> books = [];
   @override
   Future<void> replaceLibraryBooks(List<Map<String, dynamic>> value) async {
-    books = value;
+    // The fake server owns mutable storage; the upload DTO may be fixed-length.
+    books = List<Map<String, dynamic>>.of(value);
   }
 
   @override
@@ -149,6 +152,8 @@ void main() {
     },
   );
   setUp(() async {
+    SharedPreferences.setMockInitialValues({});
+    await BmobApi.instance.init();
     directory = await Directory.systemTemp.createTemp('zhidu-book-removal-');
     db = await DatabaseService.openForTesting('${directory.path}/books.db');
     await db.execute('PRAGMA foreign_keys = ON');
@@ -320,6 +325,9 @@ void main() {
       await db.close();
       db = await databaseFactory.openDatabase('${directory.path}/v14.db');
       await createLegacyAiHistoryTables(db);
+      await db.execute(
+        'CREATE TABLE user_entries (id TEXT PRIMARY KEY, user_id TEXT)',
+      );
       await db.execute('CREATE TABLE books (id TEXT PRIMARY KEY)');
       await db.execute("INSERT INTO books VALUES ('old')");
       await db.execute(
@@ -336,7 +344,7 @@ void main() {
         (await db.query('pending_upload_operations')).single['operation_id'],
         'pending',
       );
-      expect(await db.getVersion(), 18);
+      expect(await db.getVersion(), 19);
       expect(
         (await db.query('pending_upload_operations')).single['client_revision'],
         7,

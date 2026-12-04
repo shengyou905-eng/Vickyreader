@@ -96,6 +96,8 @@ class BookRecapEntry extends StatelessWidget {
 
 enum _Pane { books, materials, confirm, detail, evidence, discussion, history }
 
+enum _DirectoryState { idle, loading, ready, partial, failed }
+
 class BookRecapScreen extends StatefulWidget {
   final BookRecapWorkspace workspace;
   const BookRecapScreen({super.key, required this.workspace});
@@ -118,9 +120,16 @@ class _BookRecapScreenState extends State<BookRecapScreen>
   final _collapsed = <String>{};
   final _question = TextEditingController();
   final _feedback = TextEditingController();
+  final _fromDate = TextEditingController();
+  final _untilDate = TextEditingController();
   final _scroll = ScrollController(keepScrollOffset: false);
   String? _bookId, _cursor, _notice, _error;
   String _filter = 'all', _feedbackCategory = 'inaccurate';
+  RecapMaterialFilter _materialFilter = const RecapMaterialFilter();
+  RecapCatalogCursor? _booksNext, _materialsNext, _selectionFence;
+  _DirectoryState _booksState = _DirectoryState.idle;
+  _DirectoryState _materialsState = _DirectoryState.idle;
+  int _excludedMaterials = 0;
   bool _busy = false, _visible = true, _restore = false, _showFeedback = false;
   bool _showMore = false;
   bool _showContents = false;
@@ -182,6 +191,12 @@ class _BookRecapScreenState extends State<BookRecapScreen>
     _books = [];
     _bookNames = {};
     _materials = [];
+    _booksNext = null;
+    _materialsNext = null;
+    _selectionFence = null;
+    _booksState = _DirectoryState.idle;
+    _materialsState = _DirectoryState.idle;
+    _excludedMaterials = 0;
     _selected.clear();
     _followModes.clear();
     _followIds.clear();
@@ -263,6 +278,14 @@ class _BookRecapScreenState extends State<BookRecapScreen>
       _check(epoch);
     } catch (e) {
       if (mounted && epoch == _epoch) {
+        if (e is RecapMaterialCatalogException &&
+            e.code == 'LOCAL_CATALOG_CHANGED') {
+          _clearLocalText();
+          if (_pane == _Pane.materials) {
+            _materialsState = _DirectoryState.failed;
+          }
+          if (_pane == _Pane.books) _booksState = _DirectoryState.failed;
+        }
         _error = e is RecapClientException
             ? e.message
             : const RecapClientException('NETWORK').message;
@@ -272,12 +295,29 @@ class _BookRecapScreenState extends State<BookRecapScreen>
     }
   }
 
-  Future<void> _loadBooks(int epoch) async {
+  Future<void> _loadBooks(int epoch, {bool next = false}) async {
     _controller?.suspend();
-    final books = await w.catalog.books(w.session);
-    _check(epoch);
-    _books = books;
     _pane = _Pane.books;
+    if (!next) {
+      _clearLocalText();
+    }
+    _booksState = _DirectoryState.loading;
+    setState(() {});
+    try {
+      final page = await w.catalog.booksPage(
+        w.session,
+        cursor: next ? _booksNext : null,
+      );
+      _check(epoch);
+      _books = [if (next) ..._books, ...page.items];
+      _booksNext = page.nextCursor;
+      _booksState = page.hasMore
+          ? _DirectoryState.partial
+          : _DirectoryState.ready;
+    } catch (_) {
+      if (epoch == _epoch) _booksState = _DirectoryState.failed;
+      rethrow;
+    }
   }
 
   Future<void> _ensureConsent(int epoch) async {
@@ -307,36 +347,104 @@ class _BookRecapScreenState extends State<BookRecapScreen>
         _books.where((b) => b.id == bookId).firstOrNull?.title;
     _controller?.suspend();
     _clearLocalText();
-    final materials = await w.catalog.materials(w.session, bookId);
-    _check(epoch);
     _attachController(bookId);
-    _materials = materials;
     if (title != null) _bookNames[bookId] = title;
-    _collapsed.addAll(
-      materials.where((m) => m.preview.length > 160).map((m) => m.localId),
-    );
     _pane = _Pane.materials;
     _filter = 'all';
+    _materialFilter = const RecapMaterialFilter();
+    _fromDate.clear();
+    _untilDate.clear();
     _restore = false;
+    await _loadMaterials(epoch);
+  }
+
+  Future<void> _loadMaterials(int epoch, {bool next = false}) async {
+    _materialsState = _DirectoryState.loading;
+    if (!next) {
+      _materials = [];
+      _materialsNext = null;
+      _excludedMaterials = 0;
+    }
+    setState(() {});
+    try {
+      // Filters may change, but selections from other pages must share the same
+      // live database/session fence. IDs and explicit follow scopes are retained.
+      if (_selectionFence != null) {
+        await w.catalog.checkCurrent(w.session, _selectionFence!);
+      }
+      final page = await w.catalog.materialsPage(
+        w.session,
+        _bookId!,
+        cursor: next ? _materialsNext : null,
+        filter: _materialFilter,
+      );
+      _check(epoch);
+      _selectionFence ??= page.fence;
+      _materials = [if (next) ..._materials, ...page.items];
+      _materialsNext = page.nextCursor;
+      _excludedMaterials += page.excluded;
+      _collapsed.addAll(
+        page.items.where((m) => m.preview.length > 160).map((m) => m.localId),
+      );
+      _materialsState = page.hasMore
+          ? _DirectoryState.partial
+          : _DirectoryState.ready;
+    } catch (_) {
+      if (epoch == _epoch) _materialsState = _DirectoryState.failed;
+      rethrow;
+    }
+  }
+
+  Future<void> _changeFilter(int epoch, String kind) async {
+    DateTime? date(String value) {
+      if (value.trim().isEmpty) return null;
+      final parsed = DateTime.tryParse(value.trim());
+      if (parsed == null ||
+          !RegExp(r'^\d{4}-\d{2}-\d{2}$').hasMatch(value.trim()) ||
+          parsed.toIso8601String().substring(0, 10) != value.trim()) {
+        throw const FormatException('date');
+      }
+      return parsed;
+    }
+
+    try {
+      final from = date(_fromDate.text), end = date(_untilDate.text);
+      if (from != null && end != null && from.isAfter(end)) {
+        throw const FormatException('range');
+      }
+      _materialFilter = RecapMaterialFilter(
+        kind: kind,
+        from: from,
+        until: end == null ? null : DateTime(end.year, end.month, end.day + 1),
+      );
+    } on FormatException {
+      _error = '请输入有效的日期范围（年-月-日）。';
+      return;
+    }
+    _filter = kind;
+    await _loadMaterials(epoch);
   }
 
   Future<void> _prepare(int epoch) async {
-    final selections = _materials
-        .where((m) => _selected.contains(m.localId))
-        .map((m) {
-          final mode = _followModes[m.localId] ?? RecapFollowScope.none;
-          return RecapLocalSelection(
-            m.localId,
-            followScope: mode,
-            followUpIds: mode == RecapFollowScope.selected
-                ? (_followIds[m.localId] ?? {}).toList()
-                : [],
-          );
-        })
-        .toList();
+    if (_selected.length > 80) recapReject('RECAP_SCOPE_TOO_LARGE');
+    if (_selectionFence == null) recapReject('INVALID_SELECTION');
+    await w.catalog.checkCurrent(w.session, _selectionFence!);
+    _check(epoch);
+    final selections = _selected.map((id) {
+      final mode = _followModes[id] ?? RecapFollowScope.none;
+      return RecapLocalSelection(
+        id,
+        followScope: mode,
+        followUpIds: mode == RecapFollowScope.selected
+            ? (_followIds[id] ?? {}).toList()
+            : [],
+      );
+    }).toList();
     if (selections.isEmpty) recapReject('INVALID_SELECTION');
     await _ensureConsent(epoch);
     await _controller!.prepare(selections);
+    _check(epoch);
+    await w.catalog.checkCurrent(w.session, _selectionFence!);
     _check(epoch);
     _pane = _Pane.confirm;
   }
@@ -359,6 +467,9 @@ class _BookRecapScreenState extends State<BookRecapScreen>
 
   Future<void> _historyPage(int epoch, {bool next = false}) async {
     _controller?.suspend();
+    final priorNames = next
+        ? Map<String, String>.of(_bookNames)
+        : <String, String>{};
     _clearLocalText();
     _pane = _Pane.history;
     _abort = RecapRequestAbort();
@@ -381,9 +492,12 @@ class _BookRecapScreenState extends State<BookRecapScreen>
     // Titles are a local display association by stable ID, not remote identity.
     // Missing or unqueryable local books do not prevent privacy deletion.
     try {
-      final books = await w.catalog.books(w.session);
+      final names = await w.catalog.bookNames(
+        w.session,
+        page.items.map((item) => item.bookId).whereType<String>(),
+      );
       _check(epoch);
-      _bookNames = {for (final book in books) book.id: book.title};
+      _bookNames = {...priorNames, ...names};
     } on RecapClientException {
       _check(epoch);
     }
@@ -902,7 +1016,12 @@ class _BookRecapScreenState extends State<BookRecapScreen>
 
   List<Widget> _bookList() => [
     _heading('从一本书开始'),
-    if (_books.isEmpty && !_working) _status('还没有可选择的阅读材料。'),
+    if (_books.isEmpty && _booksState == _DirectoryState.ready && !_working)
+      _status('还没有可选择的阅读材料。'),
+    if (_booksState == _DirectoryState.partial)
+      _caption('已加载 ${_books.length} 本，仍有目录待检查；仅包含本机记录。'),
+    if (_booksState == _DirectoryState.failed)
+      _status(_books.isEmpty ? '书籍目录加载失败，请重试。' : '部分书籍已加载，后续加载失败。'),
     for (final book in _books)
       ListTile(
         contentPadding: EdgeInsets.zero,
@@ -911,6 +1030,8 @@ class _BookRecapScreenState extends State<BookRecapScreen>
         trailing: const Icon(Icons.chevron_right),
         onTap: _working ? null : () => _action((e) => _chooseBook(book.id, e)),
       ),
+    if (_booksNext != null)
+      _command('加载更多书籍', Icons.expand_more, (e) => _loadBooks(e, next: true)),
     _command('刷新书籍', Icons.refresh, _loadBooks),
   ];
 
@@ -924,8 +1045,23 @@ class _BookRecapScreenState extends State<BookRecapScreen>
   List<Widget> _materialList() => [
     _bookHeader(
       subtitle:
-          '已选择 ${_selected.length} 条 · 可用 ${_materials.where((m) => m.unavailableReason == null).length} 条',
+          '已选择 ${_selected.length} 条 · 已加载 ${_materials.length} 条 · 当前可用 ${_materials.where((m) => m.unavailableReason == null).length} 条',
     ),
+    if (_selected.isNotEmpty)
+      Align(
+        alignment: Alignment.centerLeft,
+        child: TextButton.icon(
+          icon: const Icon(Icons.clear, size: 18),
+          label: const Text('清空选择'),
+          onPressed: _working
+              ? null
+              : () => setState(() {
+                  _selected.clear();
+                  _followModes.clear();
+                  _followIds.clear();
+                }),
+        ),
+      ),
     SingleChildScrollView(
       scrollDirection: Axis.horizontal,
       child: Row(
@@ -962,21 +1098,77 @@ class _BookRecapScreenState extends State<BookRecapScreen>
                 selected: _filter == filter,
                 onSelected: _working
                     ? null
-                    : (_) => setState(() => _filter = filter),
+                    : (_) => _action((e) => _changeFilter(e, filter)),
               ),
             ),
         ],
       ),
     ),
     const SizedBox(height: 8),
-    if (_materials.isEmpty && !_working) _status('暂无可核验材料，请刷新或选择其他书籍。'),
-    for (final m in _materials.where(
-      (m) =>
-          _filter == 'all' ||
-          m.kind == _filter ||
-          (_filter == 'thought' && m.kind == 'manual'),
-    ))
-      ..._material(m),
+    ExpansionTile(
+      title: Text('时间范围', style: _style(14)),
+      tilePadding: EdgeInsets.zero,
+      children: [
+        Row(
+          children: [
+            Expanded(
+              child: TextField(
+                key: const Key('recap-date-from'),
+                controller: _fromDate,
+                enabled: !_working,
+                keyboardType: TextInputType.datetime,
+                decoration: const InputDecoration(
+                  labelText: '开始日期',
+                  hintText: '年-月-日',
+                ),
+              ),
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: TextField(
+                key: const Key('recap-date-until'),
+                controller: _untilDate,
+                enabled: !_working,
+                keyboardType: TextInputType.datetime,
+                decoration: const InputDecoration(
+                  labelText: '结束日期',
+                  hintText: '年-月-日',
+                ),
+              ),
+            ),
+          ],
+        ),
+        _command('筛选日期', Icons.filter_list, (e) => _changeFilter(e, _filter)),
+      ],
+    ),
+    if (_excludedMaterials > 0)
+      _caption('已排除 $_excludedMaterials 条来源不明或私人衍生记录。'),
+    if (_materialsState == _DirectoryState.failed && _materials.isEmpty)
+      _status('材料加载失败，请重试。'),
+    if (_materials.isEmpty &&
+        _materialsState == _DirectoryState.ready &&
+        !_working)
+      _status(
+        _filter != 'all' ||
+                _materialFilter.from != null ||
+                _materialFilter.until != null
+            ? '当前筛选没有匹配材料。'
+            : '暂无可核验材料，请刷新或选择其他书籍。',
+      ),
+    for (final m in _materials) ..._material(m),
+    _caption(
+      _materialsNext != null
+          ? '当前仅加载部分本机材料，可继续加载；云端历史总量未知。'
+          : '仅检查本机当前筛选范围，不代表整书或完整云端历史。',
+    ),
+    if (_materialsState == _DirectoryState.failed && _materials.isNotEmpty)
+      _status('部分材料已加载，后续加载失败。'),
+    if (_materialsNext != null)
+      _command(
+        '加载更多材料',
+        Icons.expand_more,
+        (e) => _loadMaterials(e, next: true),
+      ),
     Wrap(
       spacing: 8,
       children: [
@@ -1021,6 +1213,10 @@ class _BookRecapScreenState extends State<BookRecapScreen>
                 ? null
                 : (v) => setState(() {
                     if (v == true) {
+                      if (_selected.length >= 80) {
+                        _error = '单次最多选择 80 条材料；可继续浏览，不会增加生成预算。';
+                        return;
+                      }
                       _selected.add(m.localId);
                     } else {
                       _selected.remove(m.localId);
@@ -1059,33 +1255,29 @@ class _BookRecapScreenState extends State<BookRecapScreen>
             _text(m.userText),
           ],
           if (_selected.contains(m.localId) && m.followUps.isNotEmpty) ...[
-            DropdownButtonFormField<RecapFollowScope>(
-              isExpanded: true,
-              style: _style(14),
-              initialValue: _followModes[m.localId] ?? RecapFollowScope.none,
-              decoration: InputDecoration(
-                labelText: '追问范围',
-                labelStyle: _style(13, color: _muted),
-                isDense: true,
-                contentPadding: const EdgeInsets.symmetric(vertical: 12),
-              ),
-              items: const [
-                DropdownMenuItem(
-                  value: RecapFollowScope.none,
-                  child: Text('不含追问'),
-                ),
-                DropdownMenuItem(
-                  value: RecapFollowScope.all,
-                  child: Text('全部已同步追问'),
-                ),
-                DropdownMenuItem(
-                  value: RecapFollowScope.selected,
-                  child: Text('选择部分追问'),
-                ),
+            _caption('追问范围'),
+            // Keep selection inside the route. A popup route intentionally
+            // withdraws private content through the existing RouteAware gate.
+            Wrap(
+              spacing: 8,
+              children: [
+                for (final option in const {
+                  RecapFollowScope.none: '不含追问',
+                  RecapFollowScope.all: '全部已同步追问',
+                  RecapFollowScope.selected: '选择部分追问',
+                }.entries)
+                  ChoiceChip(
+                    label: Text(option.value),
+                    selected:
+                        (_followModes[m.localId] ?? RecapFollowScope.none) ==
+                        option.key,
+                    onSelected: _working
+                        ? null
+                        : (_) => setState(
+                            () => _followModes[m.localId] = option.key,
+                          ),
+                  ),
               ],
-              onChanged: _working
-                  ? null
-                  : (v) => setState(() => _followModes[m.localId] = v!),
             ),
             if (_followModes[m.localId] == RecapFollowScope.selected)
               for (final f in m.followUps)
@@ -1802,6 +1994,8 @@ class _BookRecapScreenState extends State<BookRecapScreen>
     _controller?.dispose();
     _question.dispose();
     _feedback.dispose();
+    _fromDate.dispose();
+    _untilDate.dispose();
     _scroll.dispose();
     super.dispose();
   }

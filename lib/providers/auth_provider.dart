@@ -12,6 +12,7 @@ import '../config/local_diagnostics_mode.dart';
 class AuthProvider extends ChangeNotifier {
   bool _isLoading = false;
   String? _error;
+  int _errorEpoch = 0;
 
   bool get isLoggedIn => AuthService.isLoggedIn;
   bool get isLoading => _isLoading;
@@ -41,13 +42,14 @@ class AuthProvider extends ChangeNotifier {
   }
 
   Future<bool> signUp(String email, String password) async {
+    final errorEpoch = ++_errorEpoch;
     _error = null;
     _isLoading = true;
     notifyListeners();
     try {
       final res = await AuthService.signUp(email, password);
       if (res != null && res.containsKey('error')) {
-        _error = res['error'] as String;
+        if (errorEpoch == _errorEpoch) _error = res['error'] as String;
         _isLoading = false;
         notifyListeners();
         return false;
@@ -57,7 +59,7 @@ class AuthProvider extends ChangeNotifier {
       notifyListeners();
       return true;
     } catch (e) {
-      _error = e.toString();
+      if (errorEpoch == _errorEpoch) _error = e.toString();
       _isLoading = false;
       notifyListeners();
       return false;
@@ -65,13 +67,14 @@ class AuthProvider extends ChangeNotifier {
   }
 
   Future<bool> signIn(String email, String password) async {
+    final errorEpoch = ++_errorEpoch;
     _error = null;
     _isLoading = true;
     notifyListeners();
     try {
       final res = await AuthService.signIn(email, password);
       if (res != null && res.containsKey('error')) {
-        _error = res['error'] as String;
+        if (errorEpoch == _errorEpoch) _error = res['error'] as String;
         _isLoading = false;
         notifyListeners();
         return false;
@@ -81,7 +84,7 @@ class AuthProvider extends ChangeNotifier {
       notifyListeners();
       return true;
     } catch (e) {
-      _error = e.toString();
+      if (errorEpoch == _errorEpoch) _error = e.toString();
       _isLoading = false;
       notifyListeners();
       return false;
@@ -89,6 +92,7 @@ class AuthProvider extends ChangeNotifier {
   }
 
   Future<void> signOut() async {
+    _errorEpoch++;
     ReliableUploadService.instance.stop();
     await AuthService.signOut();
     _error = null;
@@ -100,6 +104,7 @@ class AuthProvider extends ChangeNotifier {
   Future<bool> bindApple() => _runAppleAuth(bind: true);
 
   Future<bool> _runAppleAuth({required bool bind}) async {
+    final errorEpoch = ++_errorEpoch;
     _error = null;
     _isLoading = true;
     notifyListeners();
@@ -114,7 +119,9 @@ class AuthProvider extends ChangeNotifier {
       notifyListeners();
       return false;
     } catch (error) {
-      _error = error.toString().replaceFirst('Exception: ', '');
+      if (errorEpoch == _errorEpoch) {
+        _error = error.toString().replaceFirst('Exception: ', '');
+      }
       _isLoading = false;
       notifyListeners();
       return false;
@@ -122,6 +129,7 @@ class AuthProvider extends ChangeNotifier {
   }
 
   void clearError() {
+    _errorEpoch++;
     _error = null;
     notifyListeners();
   }

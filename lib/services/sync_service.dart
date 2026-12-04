@@ -15,7 +15,7 @@ class SyncService {
     'notes',
     'reading_progress',
     'bookmarks',
-    'user_entries',
+    // Reading traces use BookService + ReliableUpload, never legacy timestamp merge.
   ];
   String? _userId;
 
@@ -212,12 +212,7 @@ class SyncService {
       'user_id': newUserId,
       'updated_at': now,
     }, where: "user_id = '' OR user_id IS NULL");
-    await db.update(
-      'user_entries',
-      {'user_id': newUserId, 'updated_at': now},
-      where:
-          "(user_id = '' OR user_id IS NULL) AND source NOT IN ('ai_explanation', 'ai_question')",
-    );
+    // Unknown legacy trace ownership is quarantined, not claimed on login.
     ReadingSourceChanges.committed();
     await db.execute('''
       CREATE TABLE IF NOT EXISTS free_notes (

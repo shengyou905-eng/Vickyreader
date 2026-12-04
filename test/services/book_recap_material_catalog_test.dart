@@ -28,6 +28,12 @@ class _QueryHook implements Database {
   _QueryHook(this.db, this.afterQuery);
 
   @override
+  Future<List<Map<String, Object?>>> rawQuery(
+    String sql, [
+    List<Object?>? arguments,
+  ]) => db.rawQuery(sql, arguments);
+
+  @override
   Future<List<Map<String, Object?>>> query(
     String table, {
     bool? distinct,
@@ -333,7 +339,7 @@ void main() {
   );
 
   test(
-    'unknown-owner follow-up is hidden and guard blocks parent identity',
+    'unknown-owner follow-up is hidden without blocking the parent alone',
     () async {
       await entry();
       await follow(user: '', question: 'PRIVATE UNKNOWN QUESTION');
@@ -344,36 +350,33 @@ void main() {
       );
       final item = (await catalog.materials(session, 'book-a')).single;
       expect(item.followUps, isEmpty);
-      expect(
-        item.unavailableReason,
-        const RecapClientException('LOCAL_IDENTITY_MISSING').message,
-      );
+      expect(item.unavailableReason, isNull);
     },
   );
 
   test(
-    'unsynced follow-up without remote ID is visible but parent is unavailable',
+    'unsynced follow-up has no selectable remote ID but parent alone is available',
     () async {
       await entry();
       await follow(remoteId: '', synced: 0);
       final item = (await catalog.materials(session, 'book-a')).single;
       expect(item.followUps.single.remoteId, isNull);
-      expect(
-        item.unavailableReason,
-        const RecapClientException('LOCAL_PENDING').message,
-      );
+      expect(item.unavailableReason, isNull);
     },
   );
 
-  test('conflicting follow-up aliases disable parent through guard', () async {
-    await entry();
-    await follow();
-    await follow(id: 'conflicting', parent: remote, answer: 'Changed answer');
-    expect(
-      (await catalog.materials(session, 'book-a')).single.unavailableReason,
-      const RecapClientException('LOCAL_CHANGED').message,
-    );
-  });
+  test(
+    'conflicting follow-up aliases do not disable parent-only selection',
+    () async {
+      await entry();
+      await follow();
+      await follow(id: 'conflicting', parent: remote, answer: 'Changed answer');
+      expect(
+        (await catalog.materials(session, 'book-a')).single.unavailableReason,
+        isNull,
+      );
+    },
+  );
 
   test(
     'restore exactly maps remote IDs and keeps explicit none/selected scope',
@@ -641,25 +644,52 @@ void main() {
     expect(reads, 0);
   });
 
-  test(
-    'book count overflow refuses entire result instead of truncating',
-    () async {
-      for (var i = 0; i <= BookRecapMaterialCatalog.maxBooks; i++) {
-        await entry(id: 'entry-$i', book: 'book-$i');
-      }
-      await expectLater(catalog.books(session), code('RECAP_SCOPE_TOO_LARGE'));
-    },
-  );
+  test('201 books remain reachable by stable pages', () async {
+    for (var i = 0; i < 201; i++) {
+      await entry(id: 'entry-$i', book: 'book-$i');
+    }
+    final ids = <String>[];
+    RecapCatalogCursor? cursor;
+    do {
+      final page = await catalog.booksPage(session, cursor: cursor);
+      expect(page.items.length, lessThanOrEqualTo(30));
+      ids.addAll(page.items.map((b) => b.id));
+      cursor = page.nextCursor;
+    } while (cursor != null);
+    expect(ids.length, 201);
+    expect(ids.toSet().length, 201);
+    expect(await catalog.bookNames(session, ['book-200']), {
+      'book-200': 'Same title',
+    });
+    await expectLater(
+      catalog.books(session),
+      code('LOCAL_CATALOG_PAGINATION_REQUIRED'),
+    );
+  });
 
   test(
-    'material count overflow refuses entire result instead of truncating',
+    '321 records remain reachable without raising generation limits',
     () async {
-      for (var i = 0; i <= BookRecapMaterialCatalog.maxMaterials; i++) {
-        await entry(id: 'entry-$i');
+      for (var i = 0; i < 321; i++) {
+        await entry(id: 'entry-$i', remoteId: null);
       }
+      final ids = <String>[];
+      RecapCatalogCursor? cursor;
+      do {
+        final page = await catalog.materialsPage(
+          session,
+          'book-a',
+          cursor: cursor,
+        );
+        expect(page.items.length, lessThanOrEqualTo(30));
+        ids.addAll(page.items.map((m) => m.localId));
+        cursor = page.nextCursor;
+      } while (cursor != null);
+      expect(ids.length, 321);
+      expect(ids.toSet().length, 321);
       await expectLater(
         catalog.materials(session, 'book-a'),
-        code('RECAP_SCOPE_TOO_LARGE'),
+        code('LOCAL_CATALOG_PAGINATION_REQUIRED'),
       );
     },
   );
@@ -682,7 +712,7 @@ void main() {
     await batch.commit(noResult: true);
     await expectLater(
       catalog.materials(session, 'book-a'),
-      code('RECAP_SCOPE_TOO_LARGE'),
+      code('LOCAL_CATALOG_PAGE_LIMIT'),
     );
   });
 
@@ -694,7 +724,7 @@ void main() {
       );
       await expectLater(
         catalog.materials(session, 'book-a'),
-        code('RECAP_SCOPE_TOO_LARGE'),
+        code('LOCAL_CATALOG_PAGE_LIMIT'),
       );
     },
   );
@@ -763,23 +793,21 @@ void main() {
     },
   );
 
-  test(
-    'book scan has a hard bound even when only one distinct book exists',
-    () async {
-      final batch = db.batch();
-      for (var i = 0; i <= BookRecapMaterialCatalog.maxBookScanEntries; i++) {
-        batch.insert('user_entries', {
-          'id': 'entry-$i',
-          'user_id': owner,
-          'book_id': 'book-a',
-          'source': 'highlight',
-          'created_at': '2026-01-01',
-        });
-      }
-      await batch.commit(noResult: true);
-      await expectLater(catalog.books(session), code('RECAP_SCOPE_TOO_LARGE'));
-    },
-  );
+  test('4001 records in one book do not reject the book directory', () async {
+    final batch = db.batch();
+    for (var i = 0; i < 4001; i++) {
+      batch.insert('user_entries', {
+        'id': 'entry-$i',
+        'user_id': owner,
+        'book_id': 'book-a',
+        'source': 'highlight',
+        'created_at': '2026-01-01',
+      });
+    }
+    await batch.commit(noResult: true);
+    expect((await catalog.booksPage(session)).items.single.id, 'book-a');
+    expect(await db.query('user_entries', columns: ['id']), hasLength(4001));
+  });
 
   test(
     'aggregate body budget rejects even if each individual proof fits',
@@ -789,14 +817,14 @@ void main() {
       await entry(id: 'local-b', remoteId: remote2, original: text);
       await expectLater(
         catalog.materials(session, 'book-a'),
-        code('RECAP_SCOPE_TOO_LARGE'),
+        code('LOCAL_CATALOG_PAGE_LIMIT'),
       );
     },
   );
 
   test('book title byte budget is also bounded', () async {
     await entry(title: 'x' * BookRecapMaterialCatalog.maxPayloadBytes);
-    await expectLater(catalog.books(session), code('RECAP_SCOPE_TOO_LARGE'));
+    await expectLater(catalog.books(session), code('LOCAL_CATALOG_PAGE_LIMIT'));
   });
 
   test(
@@ -824,7 +852,7 @@ void main() {
       await batch.commit(noResult: true);
       await expectLater(
         catalog.materials(session, 'book-a'),
-        code('RECAP_SCOPE_TOO_LARGE'),
+        code('LOCAL_CATALOG_PAGE_LIMIT'),
       );
     },
   );
@@ -849,6 +877,293 @@ void main() {
         code('RECAP_SCOPE_TOO_LARGE'),
       );
       expect(reads, 0);
+    },
+  );
+
+  test(
+    '1000 tied records page exactly once; database remains unchanged',
+    () async {
+      final batch = db.batch();
+      for (var i = 0; i < 1000; i++) {
+        batch.insert('user_entries', {
+          'id': 'item-${i.toString().padLeft(4, '0')}',
+          'user_id': owner,
+          'book_id': 'book-a',
+          'source': 'highlight',
+          'original_text': 'Synthetic $i',
+          'created_at': '2026-01-01T00:00:00Z',
+        });
+      }
+      await batch.commit(noResult: true);
+      final before = await db.rawQuery('SELECT total_changes()');
+      RecapCatalogCursor? cursor;
+      final ids = <String>[];
+      var pages = 0;
+      do {
+        final page = await catalog.materialsPage(
+          session,
+          'book-a',
+          cursor: cursor,
+        );
+        expect(page.items.length, lessThanOrEqualTo(30));
+        ids.addAll(page.items.map((m) => m.localId));
+        cursor = page.nextCursor;
+        pages++;
+      } while (cursor != null);
+      expect(pages, 34);
+      expect(
+        ids,
+        List.generate(1000, (i) => 'item-${i.toString().padLeft(4, '0')}'),
+      );
+      expect(await db.rawQuery('SELECT total_changes()'), before);
+    },
+  );
+
+  test('SQL book/type/date filters precede bounded body projections', () async {
+    for (var i = 0; i < 75; i++) {
+      await entry(
+        id: 'skip-$i',
+        book: i < 40 ? 'book-b' : 'book-a',
+        source: 'ai_question',
+        original: 'x' * 20000,
+        remoteId: null,
+      );
+    }
+    await entry(id: 'wanted', source: 'manual');
+    await db.update(
+      'user_entries',
+      {'created_at': '2026-02-03T12:00:00+08:00'},
+      where: 'id = ?',
+      whereArgs: ['wanted'],
+    );
+    final page = await catalog.materialsPage(
+      session,
+      'book-a',
+      filter: RecapMaterialFilter(
+        kind: 'thought',
+        from: DateTime.utc(2026, 2, 3),
+        until: DateTime.utc(2026, 2, 4),
+      ),
+    );
+    expect(page.items.single.localId, 'wanted');
+    expect(page.hasMore, false);
+    expect(
+      (await catalog.materialsPage(
+        session,
+        'book-a',
+        filter: RecapMaterialFilter(
+          kind: 'thought',
+          from: DateTime.utc(2026, 2, 4),
+        ),
+      )).items,
+      isEmpty,
+    );
+    await expectLater(
+      catalog.materialsPage(
+        session,
+        'book-a',
+        filter: const RecapMaterialFilter(kind: 'free_note'),
+      ),
+      code('INVALID_SELECTION'),
+    );
+  });
+
+  for (final mutation in ['insert', 'delete', 'edit', 'move', 'pending']) {
+    test(
+      '$mutation between pages expires cursor and selection, fresh traversal works',
+      () async {
+        for (var i = 0; i < 32; i++) {
+          await entry(id: 'item-$i', remoteId: null);
+        }
+        final first = await catalog.materialsPage(session, 'book-a');
+        expect(first.nextCursor, isNotNull);
+        switch (mutation) {
+          case 'insert':
+            await entry(id: 'new');
+          case 'delete':
+            await db.delete(
+              'user_entries',
+              where: 'id = ?',
+              whereArgs: ['item-31'],
+            );
+          case 'edit':
+            await db.update(
+              'user_entries',
+              {'created_at': '2027-01-01'},
+              where: 'id = ?',
+              whereArgs: ['item-31'],
+            );
+          case 'move':
+            await db.update(
+              'user_entries',
+              {'book_id': 'book-b'},
+              where: 'id = ?',
+              whereArgs: ['item-31'],
+            );
+          case 'pending':
+            await pending(id: 'item-1');
+        }
+        await expectLater(
+          catalog.materialsPage(session, 'book-a', cursor: first.nextCursor),
+          code('LOCAL_CATALOG_CHANGED'),
+        );
+        await expectLater(
+          catalog.checkCurrent(session, first.fence),
+          code('LOCAL_CATALOG_CHANGED'),
+        );
+        expect(
+          (await catalog.materialsPage(session, 'book-a')).items,
+          isNotEmpty,
+        );
+      },
+    );
+  }
+
+  test('cursor is bound to account epoch, book and filters', () async {
+    for (var i = 0; i < 31; i++) {
+      await entry(id: 'item-$i', remoteId: null);
+    }
+    final first = await catalog.materialsPage(session, 'book-a');
+    await expectLater(
+      catalog.materialsPage(session, 'book-b', cursor: first.nextCursor),
+      code('LOCAL_CATALOG_CHANGED'),
+    );
+    await expectLater(
+      catalog.materialsPage(
+        session,
+        'book-a',
+        cursor: first.nextCursor,
+        filter: const RecapMaterialFilter(kind: 'thought'),
+      ),
+      code('LOCAL_CATALOG_CHANGED'),
+    );
+    AuthSessionScope.publish(other, 'synthetic-b');
+    await expectLater(
+      catalog.materialsPage(
+        AuthSessionScope.capture(),
+        'book-a',
+        cursor: first.nextCursor,
+      ),
+      code('LOCAL_CATALOG_CHANGED'),
+    );
+    AuthSessionScope.publish(owner, 'synthetic-a2');
+    await expectLater(
+      catalog.checkCurrent(AuthSessionScope.capture(), first.fence),
+      code('LOCAL_CATALOG_CHANGED'),
+    );
+  });
+
+  test('second SQLite connection writes also revoke the cursor', () async {
+    await entry();
+    final page = await catalog.materialsPage(session, 'book-a');
+    final second = await databaseFactory.openDatabase(
+      db.path,
+      options: OpenDatabaseOptions(singleInstance: false),
+    );
+    try {
+      await second.update('user_entries', {'user_input': 'Other connection'});
+      await expectLater(
+        catalog.checkCurrent(session, page.fence),
+        code('LOCAL_CATALOG_CHANGED'),
+      );
+    } finally {
+      await second.close();
+    }
+  });
+
+  test(
+    'private-only page retains continuation and cannot claim true empty',
+    () async {
+      for (var i = 0; i < 30; i++) {
+        await entry(
+          id: 'a-$i',
+          metadata: {
+            'nested': {'free_note_id': 'excluded'},
+          },
+        );
+      }
+      await entry(id: 'z-visible');
+      final page = await catalog.materialsPage(session, 'book-a');
+      expect(page.items, isEmpty);
+      expect(page.excluded, 30);
+      expect(page.hasMore, true);
+      final last = await catalog.materialsPage(
+        session,
+        'book-a',
+        cursor: page.nextCursor,
+      );
+      expect(last.items.single.localId, 'z-visible');
+      expect(last.hasMore, false);
+    },
+  );
+
+  test('mutation during a page never publishes a stale preview', () async {
+    await entry();
+    var changed = false;
+    final hook = _QueryHook(db, (table) async {
+      if (table == 'user_entry_follow_ups' && !changed) {
+        changed = true;
+        await db.update('user_entries', {'user_input': 'Concurrent'});
+      }
+    });
+    await expectLater(
+      BookRecapMaterialCatalog(
+        () async => hook,
+      ).materialsPage(session, 'book-a'),
+      code('LOCAL_CATALOG_CHANGED'),
+    );
+    expect(changed, true);
+  });
+
+  test('ordering normalizes time zones and keeps ID ties stable', () async {
+    await entry(id: 'later');
+    await entry(id: 'earlier');
+    await db.update(
+      'user_entries',
+      {'created_at': '2026-01-01T09:00:00+08:00'},
+      where: 'id = ?',
+      whereArgs: ['earlier'],
+    );
+    await db.update(
+      'user_entries',
+      {'created_at': '2026-01-01T02:00:00Z'},
+      where: 'id = ?',
+      whereArgs: ['later'],
+    );
+    expect(
+      (await catalog.materialsPage(
+        session,
+        'book-a',
+      )).items.map((m) => m.localId),
+      ['later', 'earlier'],
+    );
+  });
+
+  test(
+    'history book titles never use foreign, private or deleted identities',
+    () async {
+      await entry();
+      await entry(
+        id: 'private',
+        book: 'private',
+        metadata: {'free_note_id': 'x'},
+      );
+      await entry(id: 'foreign', book: 'foreign', user: other);
+      await entry(id: 'deleted', book: 'deleted');
+      await db.insert('locally_deleted_books', {
+        'user_id': owner,
+        'book_id': 'deleted',
+      });
+      expect(
+        await catalog.bookNames(session, [
+          'book-a',
+          'private',
+          'foreign',
+          'deleted',
+          'absent',
+        ]),
+        {'book-a': 'Same title'},
+      );
     },
   );
 }

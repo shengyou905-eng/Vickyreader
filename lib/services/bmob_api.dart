@@ -11,6 +11,7 @@ import '../config/constants.dart';
 import 'app_http_client.dart';
 import 'api_request_exception.dart';
 import 'auth_session_scope.dart';
+import 'trace_sync_conflict.dart';
 
 class BmobApi {
   static const _tokenKey = 'auth_token';
@@ -391,6 +392,9 @@ class BmobApi {
     String clientEntryId,
     Map<String, dynamic> body,
   ) async {
+    final scope = AuthSessionScope.capture();
+    await _requireConditionalTraceSync();
+    scope.check();
     final safeId = Uri.encodeComponent(clientEntryId);
     final res = await AppHttp.client
         .put(
@@ -403,6 +407,7 @@ class BmobApi {
       final data = jsonDecode(res.body) as Map<String, dynamic>;
       return data['entry'] as Map<String, dynamic>?;
     }
+    _throwTraceConflict(res, clientEntryId);
     throw Exception('同步 user_entry 失败 (HTTP ${res.statusCode})');
   }
 
@@ -410,6 +415,9 @@ class BmobApi {
     String clientEntryId,
     Map<String, dynamic> version,
   ) async {
+    final scope = AuthSessionScope.capture();
+    await _requireConditionalTraceSync();
+    scope.check();
     final safeId = Uri.encodeComponent(clientEntryId);
     final res = await AppHttp.client
         .delete(
@@ -419,6 +427,7 @@ class BmobApi {
         )
         .timeout(const Duration(seconds: 10));
     if (res.statusCode != 204) {
+      _throwTraceConflict(res, clientEntryId);
       throw Exception('删除 user_entry 失败 (HTTP ${res.statusCode})');
     }
   }
@@ -435,6 +444,48 @@ class BmobApi {
     if (res.statusCode != 204) {
       throw Exception(
         'Permanent book deletion failed (HTTP ${res.statusCode})',
+      );
+    }
+  }
+
+  Future<void> _requireConditionalTraceSync() async {
+    final scope = AuthSessionScope.capture();
+    scope.check();
+    final res = await AppHttp.client
+        .get(
+          Uri.parse(
+            '${AppConstants.apiBaseUrl}/api/entries?sync_capabilities=1',
+          ),
+          headers: _authHeaders(),
+        )
+        .timeout(const Duration(seconds: 10));
+    scope.check();
+    final data = res.statusCode == 200 ? jsonDecode(res.body) : null;
+    final c = data is Map ? data['sync_capabilities'] : null;
+    if (c is! Map || c['protocol'] != 1 || c['conditional_writes'] != true) {
+      throw StateError('Server does not support safe trace synchronization');
+    }
+  }
+
+  void _throwTraceConflict(http.Response response, String clientEntryId) {
+    if (response.statusCode != 409) return;
+    final data = jsonDecode(response.body);
+    if (data is Map && data['error_code'] == 'TRACE_SYNC_CONFLICT') {
+      final row = data['current_entry'];
+      final state = data['remote_state'];
+      // An older server's null could mean ambiguous identity. Only an
+      // explicit, verified absence may enter the server_missing path.
+      final present = row is Map &&
+          (row['client_entry_id'] == clientEntryId ||
+              (row.containsKey('client_entry_id') &&
+                  row['client_entry_id'] == null && row['id'] == clientEntryId)) &&
+          (state == 'present' || !data.containsKey('remote_state'));
+      final missing = data.containsKey('current_entry') && row == null && state == 'missing';
+      if (!present && !missing) {
+        throw StateError('Invalid conflict response');
+      }
+      throw TraceSyncConflict(
+        row == null ? null : Map<String, dynamic>.from(row),
       );
     }
   }

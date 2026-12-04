@@ -302,14 +302,17 @@ void main() {
       expect(await db.query('user_entries'), hasLength(1));
     },
   );
-  test('personal pilot ready status restores metadata but no display permit', () async {
-    handler = (_) async => http.Response(
-      jsonEncode(Map.of(current)..remove('result')), 200);
-    final c = await opened();
-    expect(c.header!.state, RecapServerState.ready);
-    expect(c.content, isNull);
-    expect(requests.single.method, 'GET');
-  });
+  test(
+    'personal pilot ready status restores metadata but no display permit',
+    () async {
+      handler = (_) async =>
+          http.Response(jsonEncode(Map.of(current)..remove('result')), 200);
+      final c = await opened();
+      expect(c.header!.state, RecapServerState.ready);
+      expect(c.content, isNull);
+      expect(requests.single.method, 'GET');
+    },
+  );
   for (final operation in ['upsert', 'delete']) {
     test('pending $operation blocks whole selection without upload', () async {
       await pending(operation);
@@ -416,13 +419,21 @@ void main() {
     },
   );
   test(
-    'pending or unknown follow-up ownership blocks even empty selection',
+    'unselected pending or unknown follow-ups stay isolated without blocking none',
     () async {
       await follow(synced: 0, remoteId: '');
-      await expectLater(inspect(), code('LOCAL_PENDING'));
+      expect((await inspect()).sources.single['follow_up_ids'], isEmpty);
+      await expectLater(
+        inspect(selection(RecapFollowScope.all)),
+        code('LOCAL_PENDING'),
+      );
       await db.delete('user_entry_follow_ups');
       await follow(user: '');
-      await expectLater(inspect(), code('LOCAL_IDENTITY_MISSING'));
+      expect((await inspect()).sources.single['follow_up_ids'], isEmpty);
+      await expectLater(
+        inspect(selection(RecapFollowScope.all)),
+        code('LOCAL_IDENTITY_MISSING'),
+      );
     },
   );
   test('follow-up parent mismatch and unknown subset are rejected', () async {
@@ -446,12 +457,15 @@ void main() {
   test(
     'local content and follow-up changes alter proof without timestamp changes',
     () async {
-      final original = await inspect();
+      final original = await inspect(selection(RecapFollowScope.all));
       await db.update('user_entries', {'user_input': 'Changed locally'});
-      final edited = await inspect();
+      final edited = await inspect(selection(RecapFollowScope.all));
       expect(edited.fingerprint, isNot(original.fingerprint));
       await follow();
-      expect((await inspect()).fingerprint, isNot(edited.fingerprint));
+      expect(
+        (await inspect(selection(RecapFollowScope.all))).fingerprint,
+        isNot(edited.fingerprint),
+      );
     },
   );
   test('default disabled client makes no network request', () async {

@@ -22,11 +22,19 @@ class _AuthScreenState extends State<AuthScreen>
   final _formKey = GlobalKey<FormState>();
   bool _obscurePassword = true;
   late final Future<bool> _appleAvailable;
+  bool _errorReady = false;
+  int _lastTabIndex = 0;
 
   @override
   void initState() {
     super.initState();
     _tabController = TabController(length: 2, vsync: this);
+    _tabController.addListener(_clearTabError);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      context.read<AuthProvider>().clearError();
+      setState(() => _errorReady = true);
+    });
     final supportsNativeApple =
         !kIsWeb &&
         (defaultTargetPlatform == TargetPlatform.iOS ||
@@ -41,8 +49,15 @@ class _AuthScreenState extends State<AuthScreen>
     if (ok && mounted) Navigator.of(context).pop(true);
   }
 
+  void _clearTabError() {
+    if (_lastTabIndex == _tabController.index) return;
+    _lastTabIndex = _tabController.index;
+    context.read<AuthProvider>().clearError();
+  }
+
   @override
   void dispose() {
+    _tabController.removeListener(_clearTabError);
     _tabController.dispose();
     _emailCtrl.dispose();
     _passwordCtrl.dispose();
@@ -149,7 +164,7 @@ class _AuthScreenState extends State<AuthScreen>
           },
         ),
         const SizedBox(height: 24),
-        if (auth.error != null)
+        if (_errorReady && auth.error != null)
           Padding(
             padding: const EdgeInsets.only(bottom: 16),
             child: Text(

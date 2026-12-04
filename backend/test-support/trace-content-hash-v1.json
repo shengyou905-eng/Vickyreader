@@ -1,0 +1,104 @@
+[
+  {
+    "name": "missing",
+    "row": {},
+    "hash": "aa35d71f539b85585c1dee1612adb3c4fb95f1b4be6869706bb4f16fdf72c74c"
+  },
+  {
+    "name": "nulls",
+    "row": {
+      "source": null,
+      "original_text": null,
+      "metadata_json": null,
+      "auto_tags": null
+    },
+    "hash": "aa35d71f539b85585c1dee1612adb3c4fb95f1b4be6869706bb4f16fdf72c74c"
+  },
+  {
+    "name": "falsy",
+    "row": {
+      "source": false,
+      "chapter_index": 0,
+      "user_input": "",
+      "is_important": 1
+    },
+    "hash": "aa35d71f539b85585c1dee1612adb3c4fb95f1b4be6869706bb4f16fdf72c74c"
+  },
+  {
+    "name": "metadata",
+    "row": {
+      "metadata_json": {
+        "z": null,
+        "a": {
+          "2": "two",
+          "10": "ten",
+          "01": "one",
+          "b": false,
+          "a": []
+        },
+        "local_id": "legacy",
+        "chapter_title": "fragment"
+      },
+      "auto_tags": [
+        "b",
+        "a",
+        "a"
+      ]
+    },
+    "hash": "09deff1e4ed9b8f1ba4ead3083fc4903e765162ec58502c9f1a8483ba6d0eeb5"
+  },
+  {
+    "name": "unicode",
+    "row": {
+      "original_text": "中文 é é 😀\n\t",
+      "metadata_json": {
+        "😀": "x",
+        "": "y",
+        "a": "\ud800"
+      }
+    },
+    "hash": "10effd18cf208111f12487f8dde5182212d3e67963cc9461e050d919b1ddceae"
+  },
+  {
+    "name": "numbers",
+    "row": {
+      "metadata_json": {
+        "n": [
+          0,
+          1,
+          1.5,
+          1e-7,
+          0.000001,
+          100000000000000000000,
+          1e+21,
+          1e+23,
+          9007199254740992,
+          5e-324,
+          1.7976931348623157e+308
+        ]
+      }
+    },
+    "hash": "e3cf402206c8a0d5f3f1590c5e5220f9628f19ae72ba46954a60a7b022442948"
+  },
+  {
+    "name": "raw-json-string",
+    "row": {
+      "metadata_json": "{\"a\":1}",
+      "auto_tags": "x,y",
+      "chapter_index": "0"
+    },
+    "hash": "e8f4526ffd775ebad830a38e50e865596af11c3f4e63fa242c005f397c5d56bc"
+  },
+  {
+    "name": "important",
+    "row": {
+      "is_important": true,
+      "metadata_json": {
+        "local_id": "different"
+      },
+      "book_id": "book",
+      "source": "thought"
+    },
+    "hash": "0f096a962d84fff81f39bddcb3b34a671ae3fb4b4cfe9edd72261536ce732478"
+  }
+]

@@ -11,6 +11,7 @@ import '../config/constants.dart';
 import '../config/local_diagnostics_mode.dart';
 import 'upload_revision.dart';
 import 'reading_source_changes.dart';
+import 'reading_sync_schema.dart';
 
 class DatabaseService {
   static Database? _db;
@@ -205,6 +206,7 @@ class DatabaseService {
     await createUploadRevisionSchema(db);
     await createProgressRevisionSchema(db);
     await createAiOwnershipSchema(db);
+    await createReadingSyncSchema(db);
   }
 
   static Future<void> _onUpgrade(
@@ -359,6 +361,9 @@ class DatabaseService {
     }
     if (oldVersion < 18) {
       await createAiOwnershipSchema(db);
+    }
+    if (oldVersion < 19) {
+      await createReadingSyncSchema(db);
     }
   }
 

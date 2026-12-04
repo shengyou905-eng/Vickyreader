@@ -5,6 +5,9 @@ import 'package:flutter/foundation.dart';
 import 'package:sqflite/sqflite.dart';
 import 'package:uuid/uuid.dart';
 import 'upload_revision.dart';
+import 'auth_session_scope.dart';
+import 'reading_sync_store.dart';
+import 'trace_sync_conflict.dart';
 
 import 'bmob_api.dart';
 import 'database_service.dart';
@@ -179,33 +182,7 @@ class ReliableUploadService {
     if (normalized.isEmpty) return;
     final db = await _databaseProvider();
     await db.readingSourceTransaction((txn) async {
-      final hasEntries = await txn.rawQuery(
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'user_entries'",
-      );
-      final unknownAi = hasEntries.isEmpty
-          ? <Map<String, Object?>>[]
-          : await txn.query(
-              'user_entries',
-              columns: ['id'],
-              where:
-                  "(user_id = '' OR user_id IS NULL) AND source IN ('ai_explanation', 'ai_question')",
-            );
-      final privateIds = unknownAi.map((row) => row['id'].toString()).toSet();
-      final anonymousRows = await txn.query(
-        'pending_upload_operations',
-        where: "user_id = ''",
-        orderBy: 'created_at ASC',
-      );
-      for (final row in anonymousRows) {
-        final pending = PendingUploadOperation.fromMap(row);
-        if (pending.entityType == 'trace' &&
-            const [
-              'ai_explanation',
-              'ai_question',
-            ].contains(pending.payload['source'])) {
-          privateIds.add(pending.entityId);
-        }
-      }
+      // Unknown trace ownership remains unknown for every source type.
       await txn.rawInsert(
         '''INSERT OR IGNORE INTO locally_deleted_books (user_id, book_id)
         SELECT ?, book_id FROM locally_deleted_books WHERE user_id = '' ''',
@@ -217,8 +194,7 @@ class ReliableUploadService {
         where: "user_id = ''",
       );
       for (final revision in revisions) {
-        if (revision['entity_type'] == 'trace' &&
-            privateIds.contains(revision['entity_id'])) {
+        if (revision['entity_type'] == 'trace') {
           continue;
         }
         await txn.insert('upload_entity_revisions', {
@@ -233,8 +209,7 @@ class ReliableUploadService {
       );
       for (final row in rows) {
         final pending = PendingUploadOperation.fromMap(row);
-        if (pending.entityType == 'trace' &&
-            privateIds.contains(pending.entityId)) {
+        if (pending.entityType == 'trace') {
           continue;
         }
         await _enqueue(
@@ -262,14 +237,15 @@ class ReliableUploadService {
     required String entityId,
     required String operation,
     Map<String, dynamic> payload = const {},
-  }) {
+  }) async {
+    final base = await ReadingSyncStore.baseline(db, userId.trim(), entityId);
     return _enqueue(
       db,
       userId: userId,
       entityType: 'trace',
       entityId: entityId,
       operation: operation,
-      payload: payload,
+      payload: {...payload, 'sync_condition': ReadingSyncStore.condition(base)},
     );
   }
 
@@ -324,6 +300,11 @@ class ReliableUploadService {
       'user_id': userId,
       'book_id': bookId,
     }, conflictAlgorithm: ConflictAlgorithm.ignore);
+    await db.delete(
+      'reading_sync_conflicts',
+      where: 'user_id = ? AND book_id = ?',
+      whereArgs: [userId, bookId],
+    );
     final rows = await db.query(
       'pending_upload_operations',
       where: 'user_id = ?',
@@ -401,7 +382,12 @@ class ReliableUploadService {
           )).isNotEmpty) {
         throw StateError('Book data was permanently deleted');
       }
-      final hash = uploadStateHash(operation, payload);
+      final material = Map<String, dynamic>.from(payload)
+        ..remove('sync_condition');
+      final hash = uploadStateHash(
+        operation,
+        operation == 'delete' ? const {} : material,
+      );
       final sameState = state?['state_hash'] == hash;
       if (sameState && current != null) {
         return current['operation_id']!.toString();
@@ -469,6 +455,11 @@ class ReliableUploadService {
 
   Future<void> _drainInternal() async {
     final userId = _userIdProvider()?.trim() ?? '';
+    final scope = AuthSessionScope.capture();
+    bool currentSession() =>
+        scope.isCurrent &&
+        _isAuthenticated() &&
+        _userIdProvider()?.trim() == userId;
     if (!_isAuthenticated() || userId.isEmpty) return;
     final db = await _databaseProvider();
     final writerId = (await db.query(
@@ -483,7 +474,7 @@ class ReliableUploadService {
       limit: 50,
     );
     for (final row in rows) {
-      if (!_isAuthenticated() || _userIdProvider()?.trim() != userId) break;
+      if (!currentSession()) break;
       final pending = PendingUploadOperation.fromMap(row);
       final current = await db.query(
         'pending_upload_operations',
@@ -495,30 +486,144 @@ class ReliableUploadService {
           current.single['generation'] != pending.generation) {
         continue;
       }
-      if (!_isAuthenticated() || _userIdProvider()?.trim() != userId) break;
+      if (!currentSession()) break;
       final startedAt = _clock();
       try {
-        final remote = await _upload(pending, writerId);
-        if (pending.entityType == 'trace' && remote != null) {
-          final remoteId = remote['id']?.toString() ?? '';
-          if (remoteId.isNotEmpty) {
-            await db.update(
-              'user_entries',
-              {'bmob_id': remoteId},
-              where: 'id = ?',
-              whereArgs: [pending.entityId],
-            );
-            ReadingSourceChanges.committed();
-          }
+        if (pending.entityType == 'trace' &&
+            await ReadingSyncStore.conflicted(db, userId, pending.entityId)) {
+          continue;
         }
-        await db.delete(
-          'pending_upload_operations',
-          where: 'operation_id = ? AND generation = ?',
-          whereArgs: [pending.operationId, pending.generation],
-        );
-        ReadingSourceChanges.committed();
+        if (!currentSession()) break;
+        final remote = await _upload(pending, writerId);
+        if (!currentSession()) break;
+        await db.readingSourceTransaction((txn) async {
+          if (!currentSession()) throw const StaleAuthSession();
+          final active = await txn.query(
+            'pending_upload_operations',
+            columns: ['operation_id'],
+            where: 'user_id = ? AND operation_id = ? AND generation = ?',
+            whereArgs: [userId, pending.operationId, pending.generation],
+          );
+          if (active.isEmpty) return;
+          if (pending.entityType == 'trace' && pending.operation != 'delete') {
+            if (remote == null ||
+                !ReadingSyncStore.validProof(remote) ||
+                remote['user_id'] != userId ||
+                remote['client_entry_id'] != pending.entityId ||
+                (remote['book_id'] ?? '') !=
+                    (pending.payload['book_id'] ?? '') ||
+                remote['sync_confirmation']['writer_id'] != writerId ||
+                remote['sync_confirmation']['client_revision'] !=
+                    pending.clientRevision ||
+                ReadingSyncStore.contentHash(remote) !=
+                    ReadingSyncStore.contentHash(pending.payload)) {
+              throw StateError('Upload confirmation unavailable or mismatched');
+            }
+            final local = await txn.query(
+              'user_entries',
+              where: 'id = ? AND user_id = ?',
+              whereArgs: [pending.entityId, userId],
+            );
+            if (local.isNotEmpty) {
+              if (ReadingSyncStore.contentHash(local.single) !=
+                      ReadingSyncStore.contentHash(remote) ||
+                  (local.single['bmob_id'] != '' &&
+                      local.single['bmob_id'] != remote['id'])) {
+                throw StateError('Local trace changed before confirmation');
+              }
+              await ReadingSyncStore.confirm(
+                txn,
+                userId,
+                pending.entityId,
+                local.single,
+                remote,
+                'ack',
+              );
+              await txn.update(
+                'user_entries',
+                {'bmob_id': remote['id']},
+                where: 'id = ? AND user_id = ?',
+                whereArgs: [pending.entityId, userId],
+              );
+            }
+          }
+          await txn.delete(
+            'pending_upload_operations',
+            where: 'operation_id = ? AND generation = ?',
+            whereArgs: [pending.operationId, pending.generation],
+          );
+          if (!currentSession()) throw const StaleAuthSession();
+        });
         _log(pending, 'success', startedAt);
-      } catch (_) {
+      } catch (error) {
+        if (!currentSession()) break;
+        if (error is TraceSyncConflict && pending.entityType == 'trace') {
+          var quarantined = false;
+          try {
+            quarantined = await db.readingSourceTransaction((tx) async {
+              if (!currentSession()) throw const StaleAuthSession();
+              final active = await tx.query(
+                'pending_upload_operations',
+                where: 'user_id = ? AND operation_id = ? AND generation = ?',
+                whereArgs: [userId, pending.operationId, pending.generation],
+              );
+              if (active.isEmpty) return true;
+              final rows = await tx.query(
+                'user_entries',
+                where: 'id = ? AND user_id = ?',
+                whereArgs: [pending.entityId, userId],
+              );
+              final base = await ReadingSyncStore.baseline(
+                tx,
+                userId,
+                pending.entityId,
+              );
+              final local = rows.isEmpty
+                  ? <String, Object?>{
+                      'id': pending.entityId,
+                      'user_id': userId,
+                      'book_id':
+                          base?['book_id'] ?? pending.payload['book_id'] ?? '',
+                      'deleted': true,
+                    }
+                  : rows.single;
+              final remote = error.current;
+              if (remote != null &&
+                  (remote['user_id'] != userId ||
+                      (remote['book_id'] ?? '') != local['book_id'] ||
+                      (remote['client_entry_id'] != pending.entityId &&
+                          remote['id'] != pending.entityId) ||
+                      !ReadingSyncStore.validProof(remote))) {
+                return false;
+              }
+              final snapshot = local['deleted'] == true && remote != null
+                  ? {
+                      'id': remote['id'],
+                      'present': true,
+                      'sync_confirmation': remote['sync_confirmation'],
+                    }
+                  : remote;
+              await ReadingSyncStore.quarantine(
+                tx,
+                userId,
+                local,
+                snapshot ??
+                    {
+                      'id': base?['remote_id'] ?? pending.entityId,
+                      'missing': true,
+                    },
+                remote == null
+                    ? 'server_missing'
+                    : 'conditional_write_rejected',
+              );
+              if (!currentSession()) throw const StaleAuthSession();
+              return true;
+            });
+          } on StaleAuthSession {
+            break;
+          }
+          if (quarantined) continue;
+        }
         final retryCount = pending.retryCount + 1;
         final failedAt = _clock().toUtc();
         await db.update(
@@ -549,6 +654,9 @@ class ReliableUploadService {
         final version = {
           'writer_id': writerId,
           'client_revision': pending.clientRevision,
+          'sync_condition':
+              pending.payload['sync_condition'] ??
+              {'protocol': 1, 'mode': 'absent'},
         };
         if (pending.operation == 'delete') {
           await _client.deleteTrace(pending.entityId, version);

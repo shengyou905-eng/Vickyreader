@@ -28,6 +28,8 @@ import 'import_service.dart';
 import 'pdf_service.dart';
 import 'reliable_upload_service.dart';
 import 'reading_source_changes.dart';
+import 'reading_trace_merge.dart';
+import 'reading_trace_read_fence.dart';
 import 'xiaou_trace_snapshot.dart';
 
 class MingtaiOverview {
@@ -902,13 +904,17 @@ class BookService {
   /// Destructive local-history removal. No ordinary shelf UI calls this.
   /// One server transaction deletes all owned book history, including other devices.
   static Future<void> permanentlyDeleteBookData(String id) async {
+    final scope = AuthSessionScope.capture();
+    scope.check();
+    final owner = scope.userId ?? '';
     final db = await DatabaseService.database;
     await db.readingSourceTransaction((txn) async {
+      scope.check();
       final traces = await txn.query(
         'user_entries',
-        columns: ['id', 'user_id'],
-        where: 'book_id = ?',
-        whereArgs: [id],
+        columns: ['id', 'user_id', 'bmob_id'],
+        where: "book_id = ? AND COALESCE(user_id, '') = ?",
+        whereArgs: [id, owner],
       );
       final books = await txn.query(
         'books',
@@ -917,6 +923,9 @@ class BookService {
         whereArgs: [id],
         limit: 1,
       );
+      if (books.isEmpty || (books.single['user_id'] ?? '') != owner) {
+        throw StateError('Book ownership cannot be verified');
+      }
       // Retain the metadata anchor for excluded, device-private chat history.
       await txn.update(
         'books',
@@ -924,32 +933,40 @@ class BookService {
         where: 'id = ?',
         whereArgs: [id],
       );
-      await txn.delete('highlights', where: 'bookId = ?', whereArgs: [id]);
-      await txn.delete('notes', where: 'bookId = ?', whereArgs: [id]);
-      await txn.delete(
+      for (final table in [
+        'highlights',
+        'notes',
         'reading_progress',
-        where: 'bookId = ?',
-        whereArgs: [id],
-      );
-      await txn.delete('bookmarks', where: 'bookId = ?', whereArgs: [id]);
+        'bookmarks',
+      ]) {
+        await txn.delete(
+          table,
+          where: "bookId = ? AND COALESCE(user_id, '') = ?",
+          whereArgs: [id, owner],
+        );
+      }
       for (final trace in traces) {
         await txn.delete(
           'user_entry_follow_ups',
-          where: 'entry_id = ?',
-          whereArgs: [trace['id']],
+          where: "(entry_id = ? OR entry_id = ?) AND COALESCE(user_id, '') = ?",
+          whereArgs: [trace['id'], trace['bmob_id'] ?? trace['id'], owner],
         );
       }
-      await txn.delete('user_entries', where: 'book_id = ?', whereArgs: [id]);
+      await txn.delete(
+        'user_entries',
+        where: "book_id = ? AND COALESCE(user_id, '') = ?",
+        whereArgs: [id, owner],
+      );
       await ReliableUploadService.instance.enqueuePermanentBookDeletion(
         txn,
-        userId: _uploadOwner(
-          books.isEmpty ? null : books.first['user_id']?.toString(),
-        ),
+        userId: owner,
         bookId: id,
         localTraceIds: traces.map((trace) => trace['id'].toString()).toList(),
       );
       await _enqueueLibrarySnapshot(txn);
+      scope.check();
     });
+    scope.check();
     unawaited(ReliableUploadService.instance.drain());
   }
 
@@ -967,24 +984,12 @@ class BookService {
   /// upload path was offline. Private free notes and full chat history are
   /// deliberately excluded.
   static Future<void> enqueueReliableUploadSnapshot() async {
+    final scope = AuthSessionScope.capture();
     final db = await DatabaseService.database;
     await db.readingSourceTransaction((txn) async {
-      final entries = await txn.query('user_entries');
-      for (final row in entries) {
-        if ((row['user_id']?.toString() ?? '').isEmpty &&
-            const ['ai_explanation', 'ai_question'].contains(row['source'])) {
-          continue;
-        }
-        final localId = row['id']?.toString() ?? '';
-        if (localId.isEmpty) continue;
-        await ReliableUploadService.instance.enqueueTrace(
-          txn,
-          userId: _uploadOwner(row['user_id']?.toString()),
-          entityId: localId,
-          operation: 'create',
-          payload: _localUserEntryMapToRemote(row),
-        );
-      }
+      scope.check();
+      // Trace edits already enqueue atomically. Missing queues/ACKs on legacy
+      // rows are unknown, not permission to auto-upload a potentially stale body.
       final progresses = await txn.rawQuery('''SELECT p.*, b.chapterTitles
          FROM reading_progress p
          LEFT JOIN books b ON b.id = p.bookId''');
@@ -1012,7 +1017,9 @@ class BookService {
         );
       }
       await _enqueueLibrarySnapshot(txn);
+      scope.check();
     });
+    scope.check();
     await ReliableUploadService.instance.drain();
   }
 
@@ -1097,14 +1104,18 @@ class BookService {
   }
 
   static Future<void> updateHighlightNote(String id, String? note) async {
+    final scope = AuthSessionScope.capture();
+    scope.check();
+    final owner = scope.userId ?? '';
     final db = await DatabaseService.database;
-    final linked = await _findLocalEntryBySourceRecordId(id, 'highlight');
     await db.readingSourceTransaction((txn) async {
+      scope.check();
+      final linked = await _findOwnedHighlightTrace(txn, id, owner);
       await txn.update(
         'highlights',
         {'note': note, 'updated_at': DateTime.now().toUtc().toIso8601String()},
-        where: 'id = ?',
-        whereArgs: [id],
+        where: "id = ? AND COALESCE(user_id, '') = ?",
+        whereArgs: [id, owner],
       );
       if (linked != null) {
         final now = DateTime.now().toUtc().toIso8601String();
@@ -1114,63 +1125,90 @@ class BookService {
         await txn.update(
           'user_entries',
           {'user_input': note ?? '', 'updated_at': now},
-          where: 'id = ?',
-          whereArgs: [linked['id']],
+          where: "id = ? AND COALESCE(user_id, '') = ?",
+          whereArgs: [linked['id'], owner],
         );
         await ReliableUploadService.instance.enqueueTrace(
           txn,
-          userId: _uploadOwner(linked['user_id']?.toString()),
+          userId: owner,
           entityId: linked['id']?.toString() ?? '',
           operation: 'update',
           payload: _localUserEntryMapToRemote(updated),
         );
       }
+      scope.check();
     });
+    scope.check();
     unawaited(ReliableUploadService.instance.drain());
   }
 
   static Future<void> deleteHighlight(String id) async {
+    final scope = AuthSessionScope.capture();
+    scope.check();
+    final owner = scope.userId ?? '';
     final db = await DatabaseService.database;
-    final linked = await _findLocalEntryBySourceRecordId(id, 'highlight');
     await db.readingSourceTransaction((txn) async {
-      await txn.delete('highlights', where: 'id = ?', whereArgs: [id]);
+      scope.check();
+      final linked = await _findOwnedHighlightTrace(txn, id, owner);
+      await txn.delete(
+        'highlights',
+        where: "id = ? AND COALESCE(user_id, '') = ?",
+        whereArgs: [id, owner],
+      );
       if (linked != null) {
         final entryId = linked['id']?.toString() ?? '';
         await txn.delete(
           'user_entry_follow_ups',
-          where: 'entry_id = ? OR entry_id = ?',
-          whereArgs: [entryId, linked['bmob_id']?.toString() ?? ''],
+          where: "(entry_id = ? OR entry_id = ?) AND COALESCE(user_id, '') = ?",
+          whereArgs: [entryId, linked['bmob_id'] ?? entryId, owner],
         );
-        await txn.delete('user_entries', where: 'id = ?', whereArgs: [entryId]);
+        await txn.delete(
+          'user_entries',
+          where: "id = ? AND COALESCE(user_id, '') = ?",
+          whereArgs: [entryId, owner],
+        );
         await ReliableUploadService.instance.enqueueTrace(
           txn,
-          userId: _uploadOwner(linked['user_id']?.toString()),
+          userId: owner,
           entityId: entryId,
           operation: 'delete',
         );
       }
+      scope.check();
     });
+    scope.check();
     unawaited(ReliableUploadService.instance.drain());
   }
 
-  static Future<Map<String, Object?>?> _findLocalEntryBySourceRecordId(
+  static Future<Map<String, Object?>?> _findOwnedHighlightTrace(
+    DatabaseExecutor db,
     String sourceRecordId,
-    String source,
+    String owner,
   ) async {
-    final db = await DatabaseService.database;
+    final highlights = await db.query(
+      'highlights',
+      where: "id = ? AND COALESCE(user_id, '') = ?",
+      whereArgs: [sourceRecordId, owner],
+    );
+    if (highlights.length != 1) {
+      throw StateError('Highlight ownership cannot be verified');
+    }
     final rows = await db.query(
       'user_entries',
-      where: 'source = ?',
-      whereArgs: [source],
-      orderBy: 'created_at DESC',
+      where: "source = ? AND book_id = ? AND COALESCE(user_id, '') = ?",
+      whereArgs: ['highlight', highlights.single['bookId'], owner],
     );
+    Map<String, Object?>? linked;
     for (final row in rows) {
       final metadata = _metadataToRemote(row['metadata_json']);
       if (metadata['source_record_id']?.toString() == sourceRecordId) {
-        return row;
+        if (linked != null) {
+          throw StateError('Ambiguous highlight trace identity');
+        }
+        linked = row;
       }
     }
-    return null;
+    return linked;
   }
 
   // ---- AI Messages ----
@@ -1373,10 +1411,15 @@ class BookService {
   }
 
   static Future<bool> syncFreeNotes({bool throwOnFailure = false}) async {
+    final scope = AuthSessionScope.capture();
     final db = await DatabaseService.database;
     await _ensureFreeNotesTable(db);
     await _restoreFreeNotesBackup(db);
-    return _syncFreeNotesIfPossible(db, throwOnFailure: throwOnFailure);
+    return _syncFreeNotesIfPossible(
+      db,
+      throwOnFailure: throwOnFailure,
+      session: scope,
+    );
   }
 
   static Future<void> saveFreeNote({
@@ -1589,16 +1632,24 @@ class BookService {
   static Future<bool> _syncFreeNotesIfPossible(
     Database db, {
     bool throwOnFailure = false,
+    AuthSessionScope? session,
   }) async {
+    final scope = session ?? AuthSessionScope.capture();
     final api = BmobApi.instance;
-    await api.init();
-    final userId = api.userId?.trim() ?? AuthService.userId?.trim() ?? '';
-    if (!api.isLoggedIn || userId.isEmpty) return false;
-
     try {
-      await _pullRemoteFreeNotesIfPossible(db, api, userId);
-      await _pushLocalFreeNotesIfPossible(db, api, userId);
+      scope.check();
+      await api.init();
+      scope.check();
+      final userId = scope.userId;
+      if (!api.isLoggedIn || userId == null || api.userId != userId) {
+        return false;
+      }
+      await _pullRemoteFreeNotesIfPossible(db, api, userId, scope);
+      scope.check();
+      await _pushLocalFreeNotesIfPossible(db, api, userId, scope);
+      scope.check();
       await _backupFreeNotes(db);
+      scope.check();
       return true;
     } catch (error) {
       if (throwOnFailure) rethrow;
@@ -1611,65 +1662,76 @@ class BookService {
     Database db,
     BmobApi api,
     String userId,
+    AuthSessionScope scope,
   ) async {
+    scope.check();
     final rows = await api.listFreeNotes(limit: 1000);
-    for (final row in rows) {
-      final id = row['id']?.toString() ?? '';
-      final content = row['content']?.toString() ?? '';
-      if (id.isEmpty || content.isEmpty) continue;
+    scope.check();
+    await db.transaction((txn) async {
+      scope.check();
+      for (final row in rows) {
+        if (row['user_id'] != userId) continue;
+        final id = row['id']?.toString() ?? '';
+        final content = row['content']?.toString() ?? '';
+        if (id.isEmpty || content.isEmpty) continue;
 
-      final remoteUpdated =
-          row['updated_at']?.toString() ??
-          DateTime.now().toUtc().toIso8601String();
-      final local = await db.query(
-        'free_notes',
-        where: 'id = ?',
-        whereArgs: [id],
-        limit: 1,
-      );
-      if (local.isNotEmpty) {
-        final localUpdated = local.first['updated_at']?.toString() ?? '';
-        final localTime = DateTime.tryParse(localUpdated);
-        final remoteTime = DateTime.tryParse(remoteUpdated);
-        if (localTime != null &&
-            remoteTime != null &&
-            localTime.isAfter(remoteTime)) {
-          await db.update(
-            'free_notes',
-            {
-              'xiaou_authorized':
-                  row['xiaou_authorized'] == true ||
-                      row['xiaou_authorized'] == 1
-                  ? 1
-                  : 0,
-            },
-            where: 'id = ?',
-            whereArgs: [id],
-          );
-          continue;
+        final remoteUpdated =
+            row['updated_at']?.toString() ??
+            DateTime.now().toUtc().toIso8601String();
+        final local = await txn.query(
+          'free_notes',
+          where: 'id = ?',
+          whereArgs: [id],
+          limit: 1,
+        );
+        if (local.isNotEmpty) {
+          if (local.first['user_id'] != userId) continue;
+          final localUpdated = local.first['updated_at']?.toString() ?? '';
+          final localTime = DateTime.tryParse(localUpdated);
+          final remoteTime = DateTime.tryParse(remoteUpdated);
+          if (localTime != null &&
+              remoteTime != null &&
+              localTime.isAfter(remoteTime)) {
+            await txn.update(
+              'free_notes',
+              {
+                'xiaou_authorized':
+                    row['xiaou_authorized'] == true ||
+                        row['xiaou_authorized'] == 1
+                    ? 1
+                    : 0,
+              },
+              where: 'id = ?',
+              whereArgs: [id],
+            );
+            continue;
+          }
         }
-      }
 
-      await db.insert('free_notes', {
-        'id': id,
-        'user_id': userId,
-        'title': row['title']?.toString() ?? '',
-        'content': content,
-        'xiaou_authorized':
-            row['xiaou_authorized'] == true || row['xiaou_authorized'] == 1
-            ? 1
-            : 0,
-        'created_at': row['created_at']?.toString() ?? remoteUpdated,
-        'updated_at': remoteUpdated,
-      }, conflictAlgorithm: ConflictAlgorithm.replace);
-    }
+        await txn.insert('free_notes', {
+          'id': id,
+          'user_id': userId,
+          'title': row['title']?.toString() ?? '',
+          'content': content,
+          'xiaou_authorized':
+              row['xiaou_authorized'] == true || row['xiaou_authorized'] == 1
+              ? 1
+              : 0,
+          'created_at': row['created_at']?.toString() ?? remoteUpdated,
+          'updated_at': remoteUpdated,
+        }, conflictAlgorithm: ConflictAlgorithm.replace);
+      }
+      scope.check();
+    });
   }
 
   static Future<void> _pushLocalFreeNotesIfPossible(
     Database db,
     BmobApi api,
     String userId,
+    AuthSessionScope scope,
   ) async {
+    scope.check();
     final rows = await db.query(
       'free_notes',
       where: "user_id = ? OR user_id = '' OR user_id IS NULL",
@@ -1678,6 +1740,7 @@ class BookService {
     );
 
     for (final row in rows) {
+      scope.check();
       final id = row['id']?.toString() ?? '';
       final content = row['content']?.toString() ?? '';
       if (id.isEmpty || content.isEmpty) continue;
@@ -1693,15 +1756,20 @@ class BookService {
         createdAt: createdAt,
         updatedAt: updatedAt,
       );
+      scope.check();
 
       final rowUserId = row['user_id']?.toString() ?? '';
       if (rowUserId.isEmpty) {
-        await db.update(
-          'free_notes',
-          {'user_id': userId},
-          where: 'id = ?',
-          whereArgs: [id],
-        );
+        await db.transaction((txn) async {
+          scope.check();
+          await txn.update(
+            'free_notes',
+            {'user_id': userId},
+            where: "id = ? AND (user_id = '' OR user_id IS NULL)",
+            whereArgs: [id],
+          );
+          scope.check();
+        });
       }
     }
   }
@@ -2116,9 +2184,47 @@ class BookService {
         scope.check();
         await db.readingSourceTransaction((txn) async {
           scope.check();
+          final current = await txn.query(
+            'user_entries',
+            where: 'id = ? AND user_id = ? AND bmob_id = ? AND book_id = ?',
+            whereArgs: [localId, scope.userId, remoteId, parent['book_id']],
+          );
+          if (current.length != 1 ||
+              await ReadingTraceMerge.hasLocalFence(
+                txn,
+                scope.userId!,
+                current.single,
+              )) {
+            throw StateError('Reading trace is unavailable');
+          }
           for (final row in rows) {
             final followUp = UserEntryFollowUp.fromRemote(row);
-            if (followUp.id.isEmpty) continue;
+            if (followUp.id.isEmpty || followUp.entryId != remoteId) continue;
+            final existing = await txn.query(
+              'user_entry_follow_ups',
+              where: 'user_id = ? AND entry_id IN (?, ?) AND remote_id = ?',
+              whereArgs: [scope.userId, localId, remoteId, followUp.id],
+            );
+            // Keep the original reading action's identity; do not create a
+            // second mirror simply because the server assigned its own time.
+            if (existing.isNotEmpty) {
+              final first = existing.first;
+              final consistent = existing.every(
+                (r) =>
+                    r['remote_synced'] == 1 &&
+                    r['question'] == first['question'] &&
+                    r['answer'] == first['answer'],
+              );
+              if (consistent) {
+                await txn.update(
+                  'user_entry_follow_ups',
+                  {'question': followUp.question, 'answer': followUp.answer},
+                  where: 'user_id = ? AND entry_id IN (?, ?) AND remote_id = ?',
+                  whereArgs: [scope.userId, localId, remoteId, followUp.id],
+                );
+              }
+              continue;
+            }
             await txn.insert(
               'user_entry_follow_ups',
               {
@@ -4265,6 +4371,11 @@ class BookService {
     if (!api.isLoggedIn) return;
 
     try {
+      final requestFence = await ReadingTraceReadFence.capture(
+        db,
+        scope.requireOwner(),
+      );
+      scope.check();
       final rows = await api.listUserEntries(
         bookId: bookId,
         source: source,
@@ -4278,19 +4389,31 @@ class BookService {
         scope.check();
         for (final row in rows) {
           if (row['user_id'] != scope.userId || scope.userId == null) continue;
-          final local = _remoteUserEntryToLocal(row);
-          final previous = await txn.query(
-            'user_entries',
-            columns: ['user_id'],
-            where: 'id = ?',
-            whereArgs: [local['id']],
+          if (bookId != null && bookId.isNotEmpty && row['book_id'] != bookId) {
+            continue;
+          }
+          final local = await ReadingTraceMerge.allowedRow(
+            txn,
+            scope.userId!,
+            _remoteUserEntryToLocal(row),
+            requestFence,
+            remoteRow: row,
           );
-          if (previous.any((r) => r['user_id'] != scope.userId)) continue;
-          await txn.insert(
+          scope.check();
+          if (local == null) continue;
+          final updated = await txn.update(
             'user_entries',
             local,
-            conflictAlgorithm: ConflictAlgorithm.replace,
+            where: 'id = ? AND user_id = ?',
+            whereArgs: [local['id'], scope.userId],
           );
+          if (updated == 0) {
+            await txn.insert(
+              'user_entries',
+              local,
+              conflictAlgorithm: ConflictAlgorithm.abort,
+            );
+          }
         }
         scope.check();
       });
@@ -4335,7 +4458,9 @@ class BookService {
   ) {
     final metadata = _metadataToRemote(row['metadata_json']);
     final remoteId = (row['id'] as String?) ?? '';
-    final localId = (metadata['local_id'] as String?) ?? remoteId;
+    final localId =
+        (row['client_entry_id'] as String?) ??
+        remoteId;
     return {
       'id': localId,
       'user_id': (row['user_id'] as String?) ?? '',
@@ -4359,7 +4484,8 @@ class BookService {
           (row['created_at'] as String?) ??
           (row['createdAt'] as String?) ??
           DateTime.now().toUtc().toIso8601String(),
-      'updated_at': (row['updatedAt'] as String?) ?? '',
+      'updated_at':
+          (row['updated_at'] as String?) ?? (row['updatedAt'] as String?) ?? '',
       'bmob_id': remoteId,
     };
   }

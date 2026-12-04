@@ -7,6 +7,7 @@ import 'auth_session_scope.dart';
 import 'book_recap_client_contract.dart';
 import 'upload_revision.dart';
 import 'xiaou_trace_snapshot.dart';
+import 'reading_sync_store.dart';
 
 class RecapLocalProof {
   final String fingerprint;
@@ -89,6 +90,9 @@ class BookRecapLocalGuard {
           whereArgs: [owner, bookId, item.localEntryId],
         );
         if (rows.length != 1) recapReject('LOCAL_IDENTITY_MISSING');
+        if (await ReadingSyncStore.conflicted(tx, owner, item.localEntryId)) {
+          recapReject('LOCAL_CHANGED');
+        }
         final row = rows.single;
         final remote = row['bmob_id']?.toString() ?? '';
         if (remote.isEmpty) recapReject('LOCAL_IDENTITY_MISSING');
@@ -134,12 +138,26 @@ class BookRecapLocalGuard {
           recapReject('LOCAL_IDENTITY_MISSING');
         }
         // Only metadata is checked here; raw source text is never logged or sent.
-        final follows = await tx.query(
-          'user_entry_follow_ups',
-          where: 'user_id = ? AND entry_id IN (?, ?)',
-          whereArgs: [owner, item.localEntryId, remote],
-          orderBy: 'id',
-        );
+        final includeFollows = item.followScope != RecapFollowScope.none;
+        final selectedOnly = item.followScope == RecapFollowScope.selected;
+        final selectedIds = item.followUpIds.toList()..sort();
+        final selectedWhere = selectedOnly
+            ? ' AND remote_id IN (${List.filled(selectedIds.length, '?').join(',')})'
+            : '';
+        final follows = !includeFollows || (selectedOnly && selectedIds.isEmpty)
+            ? <Map<String, Object?>>[]
+            : await tx.query(
+                'user_entry_follow_ups',
+                where: 'user_id = ? AND entry_id IN (?, ?)$selectedWhere',
+                whereArgs: [
+                  owner,
+                  item.localEntryId,
+                  remote,
+                  if (selectedOnly) ...selectedIds,
+                ],
+                orderBy: 'id',
+                limit: 641,
+              );
         if (follows.length > 640) recapReject('RECAP_SCOPE_TOO_LARGE');
         final byRemote = <String, Map<String, Object?>>{};
         for (final f in follows) {
@@ -150,23 +168,28 @@ class BookRecapLocalGuard {
           recapId(id);
           final previous = byRemote[id];
           if (previous != null &&
-              [
-                'question',
-                'answer',
-                'created_at',
-              ].any((k) => previous[k] != f[k])) {
+              ['question', 'answer'].any((k) => previous[k] != f[k])) {
             recapReject('LOCAL_CHANGED');
           }
           byRemote[id] = f;
         }
         // Unknown ownership is preserved but cannot silently become this account's input.
-        final unknown = await tx.query(
-          'user_entry_follow_ups',
-          columns: ['id'],
-          where: "(user_id IS NULL OR user_id = '') AND entry_id IN (?, ?)",
-          whereArgs: [item.localEntryId, remote],
-          limit: 1,
-        );
+        // Unknown rows remain isolated. Only selected identities can block a
+        // subset; an explicit empty scope never includes these rows.
+        final unknown = !includeFollows || (selectedOnly && selectedIds.isEmpty)
+            ? <Map<String, Object?>>[]
+            : await tx.query(
+                'user_entry_follow_ups',
+                columns: ['id'],
+                where:
+                    "(user_id IS NULL OR user_id = '') AND entry_id IN (?, ?)$selectedWhere",
+                whereArgs: [
+                  item.localEntryId,
+                  remote,
+                  if (selectedOnly) ...selectedIds,
+                ],
+                limit: 1,
+              );
         if (unknown.isNotEmpty) recapReject('LOCAL_IDENTITY_MISSING');
         if (!byRemote.keys.toSet().containsAll(item.followUpIds)) {
           recapReject('LOCAL_IDENTITY_MISSING');

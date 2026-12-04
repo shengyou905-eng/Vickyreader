@@ -12,6 +12,7 @@ void main() {
     '${dir.path}/$name',
     version: 17,
     onCreate: (db, _) async {
+      await db.execute('CREATE TABLE user_entries (id TEXT PRIMARY KEY, user_id TEXT)');
       await db.execute(
         'CREATE TABLE ai_messages (id TEXT PRIMARY KEY, bookId TEXT, role TEXT, content TEXT, timestamp TEXT)',
       );
@@ -50,7 +51,7 @@ void main() {
   });
 
   test(
-    'actual 17 to 18 upgrade preserves every legacy field and never assigns ownership; replay is idempotent',
+    'actual 17 through 19 upgrade preserves every legacy field and never assigns ownership; replay is idempotent',
     () async {
       var db = await legacy('legacy.db');
       final message = await db.query('ai_messages');
@@ -58,7 +59,7 @@ void main() {
       final business = await db.query('highlights');
       await db.close();
       db = await DatabaseService.openForTesting('${dir.path}/legacy.db');
-      expect(await db.getVersion(), 18);
+      expect(await db.getVersion(), 19);
       final messagesAfter = await db.query('ai_messages');
       final followupsAfter = await db.query('user_entry_follow_ups');
       expect(
